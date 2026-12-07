@@ -35,6 +35,20 @@ pub fn padded_bits_for_dim(vector_dim: usize) -> Result<u32> {
         .map_err(|_| FloeError::InvalidQuery("padded_bits exceeds u32".to_string()))
 }
 
+/// Stage-1 Binary Quantization scoring mode for quantization & rotation ablations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BqScoringMode {
+    /// Production default: Randomized FWHT rotation + 4-bit asymmetric query bit-planes
+    /// (`AND + popcount`).
+    #[default]
+    FwhtAsymmetric4Bit,
+    /// Randomized FWHT rotation + 1-bit symmetric query quantization (`XOR + popcount`).
+    FwhtSymmetric1Bit,
+    /// Identity (no FWHT rotation, no random signs) + 1-bit symmetric query quantization
+    /// (`XOR + popcount`). Pair with an index built with `bq_rotation_enabled = false`.
+    NoRotationSymmetric1Bit,
+}
+
 /// Deterministic Randomized Fast Walsh-Hadamard Transform (`H_P / sqrt(P) * D_signs`)
 /// for RaBitQ 1-bit residual quantization.
 #[derive(Debug, Clone)]
@@ -42,22 +56,42 @@ pub struct RabitqRotator {
     vector_dim: usize,
     padded_bits: u32,
     signs: Vec<f32>,
+    enable_rotation: bool,
 }
 
 impl RabitqRotator {
     pub fn new(vector_dim: usize, rotation_seed: u64) -> Result<Self> {
+        Self::new_with_rotation(vector_dim, rotation_seed, true)
+    }
+
+    /// Creates a rotator with optional Randomized FWHT enabled.
+    ///
+    /// When `enable_rotation == false`, [`Self::rotate_into`] performs an identity copy
+    /// (zero-padded to `padded_bits`) with no random sign flips and no Walsh-Hadamard transform,
+    /// isolating the recall impact of FWHT rotation in ablation studies.
+    pub fn new_with_rotation(
+        vector_dim: usize,
+        rotation_seed: u64,
+        enable_rotation: bool,
+    ) -> Result<Self> {
         let padded_bits = padded_bits_for_dim(vector_dim)?;
         let p = padded_bits as usize;
-        let mut rng = ChaCha8Rng::seed_from_u64(rotation_seed);
-        let mut signs = Vec::with_capacity(p);
-        for _ in 0..p {
-            let bit: u8 = rng.random_range(0..2);
-            signs.push(if bit == 0 { 1.0f32 } else { -1.0f32 });
-        }
+        let signs = if enable_rotation {
+            let mut rng = ChaCha8Rng::seed_from_u64(rotation_seed);
+            let mut s = Vec::with_capacity(p);
+            for _ in 0..p {
+                let bit: u8 = rng.random_range(0..2);
+                s.push(if bit == 0 { 1.0f32 } else { -1.0f32 });
+            }
+            s
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             vector_dim,
             padded_bits,
             signs,
+            enable_rotation,
         })
     }
 
@@ -73,10 +107,22 @@ impl RabitqRotator {
         (self.padded_bits as usize) / 64
     }
 
-    /// Applies `H_P / sqrt(P) * D_signs` to `input` (zero-padded to `padded_bits`).
+    pub fn rotation_enabled(&self) -> bool {
+        self.enable_rotation
+    }
+
+    /// Applies `H_P / sqrt(P) * D_signs` to `input` (zero-padded to `padded_bits`),
+    /// or identity copy + zero-pad when `enable_rotation == false`.
     pub fn rotate_into(&self, input: &[f32], out: &mut [f32]) {
         let p = self.padded_bits as usize;
         let copy_len = input.len().min(self.vector_dim).min(p);
+        if !self.enable_rotation {
+            out[..copy_len].copy_from_slice(&input[..copy_len]);
+            for v in out[copy_len..p].iter_mut() {
+                *v = 0.0;
+            }
+            return;
+        }
         for i in 0..copy_len {
             out[i] = input[i] * self.signs[i];
         }
@@ -105,6 +151,15 @@ impl RabitqRotator {
         for v in out[..p].iter_mut() {
             *v *= scale;
         }
+    }
+
+    /// Quantizes a query (or centroid-centered query residual) into a 1-bit code
+    /// for symmetric 1-bit Stage-1 scoring (`XOR + popcount`), returning
+    /// `(q_code, q_res_norm, q_corr)`.
+    pub fn quantize_query_1bit(&self, query_res: &[f32]) -> (Vec<u64>, f32, f32) {
+        let mut code = vec![0u64; self.words_per_vec()];
+        let (norm, corr) = self.quantize_residual(query_res, &mut code);
+        (code, norm, corr)
     }
 
     /// Quantizes `residual` into 1-bit `code_out` (`words_per_vec` u64s), returning

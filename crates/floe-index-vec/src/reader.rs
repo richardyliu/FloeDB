@@ -13,7 +13,7 @@ use floe_core::{
 use floe_storage::ObjectStore;
 use futures::future::try_join_all;
 
-use crate::bq::{BqClusterBlockSlice, BqCodesHeader, BqCodesSlice, RabitqRotator};
+use crate::bq::{BqClusterBlockSlice, BqCodesHeader, BqCodesSlice, BqScoringMode, RabitqRotator};
 use crate::format::{CentroidsSlice, ClusterBlockSlice, QuantType, SelectedCluster, StorageLayout};
 
 pub const DEFAULT_BQ_OVERSAMPLE_FACTOR: usize = 12;
@@ -89,6 +89,7 @@ pub struct IvfIndexReader<S: ObjectStore> {
     cache: Option<Arc<dyn CacheLayer>>,
     bq_oversample_factor: usize,
     use_bq: bool,
+    bq_scoring_mode: BqScoringMode,
     full_bq_prefetch_threshold_bytes: u64,
 }
 
@@ -99,6 +100,7 @@ impl<S: ObjectStore> Clone for IvfIndexReader<S> {
             cache: self.cache.clone(),
             bq_oversample_factor: self.bq_oversample_factor,
             use_bq: self.use_bq,
+            bq_scoring_mode: self.bq_scoring_mode,
             full_bq_prefetch_threshold_bytes: self.full_bq_prefetch_threshold_bytes,
         }
     }
@@ -110,6 +112,7 @@ impl<S: ObjectStore> std::fmt::Debug for IvfIndexReader<S> {
             .field("has_cache", &self.cache.is_some())
             .field("bq_oversample_factor", &self.bq_oversample_factor)
             .field("use_bq", &self.use_bq)
+            .field("bq_scoring_mode", &self.bq_scoring_mode)
             .field(
                 "full_bq_prefetch_threshold_bytes",
                 &self.full_bq_prefetch_threshold_bytes,
@@ -125,6 +128,7 @@ impl<S: ObjectStore> IvfIndexReader<S> {
             cache: None,
             bq_oversample_factor: DEFAULT_BQ_OVERSAMPLE_FACTOR,
             use_bq: true,
+            bq_scoring_mode: BqScoringMode::default(),
             full_bq_prefetch_threshold_bytes: 0,
         }
     }
@@ -135,6 +139,7 @@ impl<S: ObjectStore> IvfIndexReader<S> {
             cache: Some(cache),
             bq_oversample_factor: DEFAULT_BQ_OVERSAMPLE_FACTOR,
             use_bq: true,
+            bq_scoring_mode: BqScoringMode::default(),
             full_bq_prefetch_threshold_bytes: 0,
         }
     }
@@ -147,6 +152,15 @@ impl<S: ObjectStore> IvfIndexReader<S> {
     pub fn with_bq_enabled(mut self, enabled: bool) -> Self {
         self.use_bq = enabled;
         self
+    }
+
+    pub fn with_bq_scoring_mode(mut self, mode: BqScoringMode) -> Self {
+        self.bq_scoring_mode = mode;
+        self
+    }
+
+    pub fn bq_scoring_mode(&self) -> BqScoringMode {
+        self.bq_scoring_mode
     }
 
     /// Configures an optional byte threshold below which a monolithic `bq_codes.bin` may be
@@ -661,7 +675,9 @@ impl<S: ObjectStore> IvfIndexReader<S> {
         mut cache_tier_hits: CacheTierHits,
     ) -> Result<VectorSearchResult> {
         let dim = centroids.vector_dim as usize;
-        let rotator = RabitqRotator::new(dim, rotation_seed)?;
+        let enable_rotation =
+            !matches!(self.bq_scoring_mode, BqScoringMode::NoRotationSymmetric1Bit);
+        let rotator = RabitqRotator::new_with_rotation(dim, rotation_seed, enable_rotation)?;
         let clusters_probed = selected_clusters.len();
 
         let q_hat_opt = if matches!(centroids.metric, DistanceMetric::Cosine) {
@@ -682,8 +698,17 @@ impl<S: ObjectStore> IvfIndexReader<S> {
             None
         };
 
-        let dot_q_planes = if matches!(centroids.metric, DistanceMetric::DotProduct) {
+        let dot_q_planes = if matches!(centroids.metric, DistanceMetric::DotProduct)
+            && self.bq_scoring_mode == BqScoringMode::FwhtAsymmetric4Bit
+        {
             Some(rotator.quantize_query_4bit(query))
+        } else {
+            None
+        };
+        let dot_q_1bit = if matches!(centroids.metric, DistanceMetric::DotProduct)
+            && self.bq_scoring_mode != BqScoringMode::FwhtAsymmetric4Bit
+        {
+            Some(rotator.quantize_query_1bit(query))
         } else {
             None
         };
@@ -697,8 +722,8 @@ impl<S: ObjectStore> IvfIndexReader<S> {
             Vec::new()
         };
 
-        // Stage 1: Score fetched BQ blocks using centroid-centered residuals + asymmetric 4-bit
-        // query bit-planes to collect top-M oversampled candidates.
+        // Stage 1: Score fetched BQ blocks using centroid-centered residuals according to
+        // `self.bq_scoring_mode` to collect top-M oversampled candidates.
         let mut stage1_candidates: Vec<(usize, usize, f32)> = Vec::new();
 
         for (sel_idx, (sc, bq_block)) in selected_clusters.iter().zip(bq_blocks.iter()).enumerate()
@@ -709,45 +734,97 @@ impl<S: ObjectStore> IvfIndexReader<S> {
                 continue;
             }
 
-            let scored = match centroids.metric {
-                DistanceMetric::Cosine => {
-                    let mu_c = centroids.centroid_vec(sc.cluster_idx)?;
-                    if let Some(ref q_hat) = q_hat_opt {
-                        for d in 0..dim {
-                            q_res_buf[d] = q_hat[d] - mu_c[d];
+            let scored = match self.bq_scoring_mode {
+                BqScoringMode::FwhtAsymmetric4Bit => match centroids.metric {
+                    DistanceMetric::Cosine => {
+                        let mu_c = centroids.centroid_vec(sc.cluster_idx)?;
+                        if let Some(ref q_hat) = q_hat_opt {
+                            for d in 0..dim {
+                                q_res_buf[d] = q_hat[d] - mu_c[d];
+                            }
                         }
-                    }
-                    let q_planes = rotator.quantize_query_4bit(&q_res_buf);
-                    bq_block.score_candidates_4bit(
-                        DistanceMetric::Cosine,
-                        &q_planes,
-                        sc.score,
-                        allowed_slots,
-                    )?
-                }
-                DistanceMetric::L2 => {
-                    let mu_c = centroids.centroid_vec(sc.cluster_idx)?;
-                    for d in 0..dim {
-                        q_res_buf[d] = query[d] - mu_c[d];
-                    }
-                    let q_planes = rotator.quantize_query_4bit(&q_res_buf);
-                    bq_block.score_candidates_4bit(
-                        DistanceMetric::L2,
-                        &q_planes,
-                        sc.score,
-                        allowed_slots,
-                    )?
-                }
-                DistanceMetric::DotProduct => {
-                    if let Some(ref q_planes) = dot_q_planes {
+                        let q_planes = rotator.quantize_query_4bit(&q_res_buf);
                         bq_block.score_candidates_4bit(
-                            DistanceMetric::DotProduct,
-                            q_planes,
+                            DistanceMetric::Cosine,
+                            &q_planes,
                             sc.score,
                             allowed_slots,
                         )?
-                    } else {
-                        Vec::new()
+                    }
+                    DistanceMetric::L2 => {
+                        let mu_c = centroids.centroid_vec(sc.cluster_idx)?;
+                        for d in 0..dim {
+                            q_res_buf[d] = query[d] - mu_c[d];
+                        }
+                        let q_planes = rotator.quantize_query_4bit(&q_res_buf);
+                        bq_block.score_candidates_4bit(
+                            DistanceMetric::L2,
+                            &q_planes,
+                            sc.score,
+                            allowed_slots,
+                        )?
+                    }
+                    DistanceMetric::DotProduct => {
+                        if let Some(ref q_planes) = dot_q_planes {
+                            bq_block.score_candidates_4bit(
+                                DistanceMetric::DotProduct,
+                                q_planes,
+                                sc.score,
+                                allowed_slots,
+                            )?
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                },
+                BqScoringMode::FwhtSymmetric1Bit | BqScoringMode::NoRotationSymmetric1Bit => {
+                    match centroids.metric {
+                        DistanceMetric::Cosine => {
+                            let mu_c = centroids.centroid_vec(sc.cluster_idx)?;
+                            if let Some(ref q_hat) = q_hat_opt {
+                                for d in 0..dim {
+                                    q_res_buf[d] = q_hat[d] - mu_c[d];
+                                }
+                            }
+                            let (q_code, q_norm, q_corr) = rotator.quantize_query_1bit(&q_res_buf);
+                            bq_block.score_candidates(
+                                DistanceMetric::Cosine,
+                                &q_code,
+                                q_norm,
+                                q_corr,
+                                sc.score,
+                                allowed_slots,
+                            )?
+                        }
+                        DistanceMetric::L2 => {
+                            let mu_c = centroids.centroid_vec(sc.cluster_idx)?;
+                            for d in 0..dim {
+                                q_res_buf[d] = query[d] - mu_c[d];
+                            }
+                            let (q_code, q_norm, q_corr) = rotator.quantize_query_1bit(&q_res_buf);
+                            bq_block.score_candidates(
+                                DistanceMetric::L2,
+                                &q_code,
+                                q_norm,
+                                q_corr,
+                                sc.score,
+                                allowed_slots,
+                            )?
+                        }
+                        DistanceMetric::DotProduct => {
+                            if let Some((ref q_code, q_norm, q_corr)) = dot_q_1bit {
+                                bq_block.score_candidates(
+                                    DistanceMetric::DotProduct,
+                                    q_code,
+                                    q_norm,
+                                    q_corr,
+                                    sc.score,
+                                    allowed_slots,
+                                )?
+                            } else {
+                                Vec::new()
+                            }
+                        }
                     }
                 }
             };

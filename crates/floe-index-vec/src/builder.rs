@@ -78,7 +78,7 @@ pub fn build_ivf_index(
 }
 
 /// Clusters `docs` with K-Means and encodes `centroids.bin`, 64-byte-aligned `postings.bin`,
-/// and optionally 1-bit RaBitQ `bq_codes.bin`.
+/// and optionally 1-bit RaBitQ `bq_codes.bin` (with Randomized FWHT enabled).
 pub fn build_ivf_index_with_bq(
     docs: &[IndexDocument],
     vector_dim: usize,
@@ -86,6 +86,29 @@ pub fn build_ivf_index_with_bq(
     config: IvfBuildConfig,
     enable_bq: bool,
     rotation_seed: u64,
+) -> Result<BuiltIvfIndex> {
+    build_ivf_index_with_bq_options(
+        docs,
+        vector_dim,
+        metric,
+        config,
+        enable_bq,
+        rotation_seed,
+        true,
+    )
+}
+
+/// Clusters `docs` with K-Means and encodes `centroids.bin`, 64-byte-aligned `postings.bin`,
+/// and optionally 1-bit RaBitQ `bq_codes.bin`, with explicit control over `bq_rotation_enabled`
+/// (default `true` in [`build_ivf_index_with_bq`]).
+pub fn build_ivf_index_with_bq_options(
+    docs: &[IndexDocument],
+    vector_dim: usize,
+    metric: DistanceMetric,
+    config: IvfBuildConfig,
+    enable_bq: bool,
+    rotation_seed: u64,
+    bq_rotation_enabled: bool,
 ) -> Result<BuiltIvfIndex> {
     if vector_dim == 0 {
         return Err(FloeError::InvalidQuery(
@@ -191,7 +214,8 @@ pub fn build_ivf_index_with_bq(
     let encoded_postings = PostingsFile::encode_blocks(&blocks)?;
 
     let (bq_bytes, bq_ranges, bq_padded_bits) = if enable_bq {
-        let rotator = RabitqRotator::new(vector_dim, rotation_seed)?;
+        let rotator =
+            RabitqRotator::new_with_rotation(vector_dim, rotation_seed, bq_rotation_enabled)?;
         let padded_bits = rotator.padded_bits();
         let mut bq_blocks = Vec::with_capacity(cluster_count);
         for (cid, block) in blocks.iter().enumerate() {
@@ -279,6 +303,31 @@ pub fn build_sharded_ivf_index(
     config: IvfBuildConfig,
     enable_bq: bool,
     rotation_seed: u64,
+) -> Result<BuiltShardedIvfIndex> {
+    build_sharded_ivf_index_with_options(
+        ns,
+        docs,
+        vector_dim,
+        metric,
+        config,
+        enable_bq,
+        rotation_seed,
+        true,
+    )
+}
+
+/// Clusters `docs` with K-Means and encodes a v2 cluster-sharded index with explicit control over
+/// `bq_rotation_enabled` (default `true` in [`build_sharded_ivf_index`]).
+#[allow(clippy::too_many_arguments)]
+pub fn build_sharded_ivf_index_with_options(
+    ns: &str,
+    docs: &[IndexDocument],
+    vector_dim: usize,
+    metric: DistanceMetric,
+    config: IvfBuildConfig,
+    enable_bq: bool,
+    rotation_seed: u64,
+    bq_rotation_enabled: bool,
 ) -> Result<BuiltShardedIvfIndex> {
     if vector_dim == 0 {
         return Err(FloeError::InvalidQuery(
@@ -375,7 +424,11 @@ pub fn build_sharded_ivf_index(
     }
 
     let rotator = if enable_bq {
-        Some(RabitqRotator::new(vector_dim, rotation_seed)?)
+        Some(RabitqRotator::new_with_rotation(
+            vector_dim,
+            rotation_seed,
+            bq_rotation_enabled,
+        )?)
     } else {
         None
     };

@@ -17,8 +17,8 @@ use floe_index_fts::{
     Bm25IndexReader,
 };
 use floe_index_vec::{
-    CentroidsFile, CentroidsSlice, ClusterBlockSlice, IvfIndexReader, VectorSearchResult,
-    DEFAULT_BQ_OVERSAMPLE_FACTOR,
+    BqScoringMode, CentroidsFile, CentroidsSlice, ClusterBlockSlice, IvfIndexReader,
+    VectorSearchResult, DEFAULT_BQ_OVERSAMPLE_FACTOR,
 };
 use floe_storage::ObjectStore;
 use floe_wal::{
@@ -200,6 +200,11 @@ impl<S: ObjectStore> FloeQueryEngine<S> {
 
     pub fn with_bq_enabled(mut self, enabled: bool) -> Self {
         self.vec_reader = self.vec_reader.with_bq_enabled(enabled);
+        self
+    }
+
+    pub fn with_bq_scoring_mode(mut self, mode: BqScoringMode) -> Self {
+        self.vec_reader = self.vec_reader.with_bq_scoring_mode(mode);
         self
     }
 

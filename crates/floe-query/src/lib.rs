@@ -5,6 +5,7 @@ pub mod filter;
 
 pub use engine::{FloeQueryEngine, QueryEngine};
 pub use filter::eval_filter;
+pub use floe_index_vec::BqScoringMode;
 
 #[cfg(test)]
 mod tests {
@@ -1956,5 +1957,21 @@ mod tests {
         let resp_scan = engine.query(req_scan).await.unwrap();
         assert_eq!(resp_scan.hits.len(), 20);
         assert_eq!(store.inner.immutability_violations(), 0);
+    }
+
+    #[tokio::test]
+    async fn query_engine_forwards_bq_scoring_mode() {
+        let store = Arc::new(InMemoryObjectStore::new());
+        let engine = FloeQueryEngine::new(Arc::clone(&store))
+            .with_bq_scoring_mode(BqScoringMode::FwhtSymmetric1Bit);
+        assert_eq!(
+            engine.vec_reader().bq_scoring_mode(),
+            BqScoringMode::FwhtSymmetric1Bit
+        );
+        let default_engine = FloeQueryEngine::new(store);
+        assert_eq!(
+            default_engine.vec_reader().bq_scoring_mode(),
+            BqScoringMode::FwhtAsymmetric4Bit
+        );
     }
 }

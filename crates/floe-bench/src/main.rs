@@ -2,7 +2,17 @@ use std::fs;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use floe_bench::ablations::{
+    run_ablation_chunk_size, run_ablation_filter_selectivity, run_ablation_quantization,
+    run_sift1m_multirepeat, ChunkAblationConfig, FilterAblationConfig, QuantAblationConfig,
+    SiftMultiRepeatConfig,
+};
+use floe_bench::cloud::{run_cloud_benchmark, write_cloud_outputs, CloudBackend, CloudBenchConfig};
 use floe_bench::datasets::{fetch_sift1m, DEFAULT_SIFT1M_DIR};
+use floe_bench::highdim::{
+    run_beir_hybrid_benchmark, run_gist_benchmark, write_beir_hybrid_outputs, write_gist_outputs,
+    BeirHybridConfig, GistBenchConfig, DEFAULT_BEIR_FIQA_DIR, DEFAULT_GIST1M_DIR,
+};
 use floe_bench::step1::{run_step1_benchmark, write_step1_outputs, Step1BenchConfig};
 use floe_bench::step2::{run_step2_benchmark, write_step2_outputs, Step2BenchConfig};
 use floe_bench::step3::{run_step3_benchmark, write_step3_outputs, Step3BenchConfig};
@@ -17,6 +27,21 @@ enum CliMetric {
     L2,
     Cosine,
     Dot,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliCloudBackend {
+    R2,
+    S3,
+}
+
+impl From<CliCloudBackend> for CloudBackend {
+    fn from(value: CliCloudBackend) -> Self {
+        match value {
+            CliCloudBackend::R2 => CloudBackend::R2,
+            CliCloudBackend::S3 => CloudBackend::S3,
+        }
+    }
 }
 
 impl From<CliMetric> for DistanceMetric {
@@ -238,6 +263,237 @@ enum Commands {
         /// Deterministic PRNG seed.
         #[arg(long, default_value_t = 2026120607)]
         seed: u64,
+    },
+    /// Run live real-cloud object-storage benchmark against Cloudflare R2 or AWS S3.
+    CloudBench {
+        /// Target cloud backend (`r2` or `s3`).
+        #[arg(long, value_enum)]
+        backend: CliCloudBackend,
+        /// Path to `.env.bench` file containing cloud credentials (never printed).
+        #[arg(long, default_value = ".env.bench")]
+        env_file: PathBuf,
+        /// Output directory for `real_cloud_{r2,s3}.{json,csv}`.
+        #[arg(long, default_value = "paper/data")]
+        output_dir: PathBuf,
+        /// Local SIFT-1M cache directory.
+        #[arg(long, default_value = DEFAULT_SIFT1M_DIR)]
+        sift_dir: PathBuf,
+        /// SIFT-1M document count to upload and query (default 500,000).
+        #[arg(long, default_value_t = 500_000)]
+        doc_count: usize,
+        /// IVF cluster count (default 2048).
+        #[arg(long, default_value_t = 2048)]
+        clusters: u32,
+        /// Number of stratified queries per operating point (default 100).
+        #[arg(long, default_value_t = 100)]
+        queries: usize,
+        /// Number of independent cold query repeats (default 3).
+        #[arg(long, default_value_t = 3)]
+        cold_repeats: usize,
+        /// Concurrent writers for Phase 1 real-cloud CAS + WAL test.
+        #[arg(long, default_value_t = 16)]
+        cas_writers: usize,
+        /// Total mixed ops for Phase 1 real-cloud CAS + WAL test.
+        #[arg(long, default_value_t = 640)]
+        cas_total_ops: usize,
+        /// Document count for Phase 3 real-cloud SPFresh incremental update test.
+        #[arg(long, default_value_t = 100_000)]
+        spfresh_docs: usize,
+        /// Cluster count for Phase 3 real-cloud SPFresh test.
+        #[arg(long, default_value_t = 512)]
+        spfresh_clusters: u32,
+        /// Incremental SPFresh update rounds on real cloud.
+        #[arg(long, default_value_t = 2)]
+        spfresh_rounds: usize,
+        /// Concurrent object upload workers.
+        #[arg(long, default_value_t = 32)]
+        upload_concurrency: usize,
+        /// Skip temporary bucket object cleanup (NOT recommended).
+        #[arg(long, default_value_t = false)]
+        no_cleanup: bool,
+    },
+    /// Run TEXMEX GIST-1M (960d L2) high-dimensional benchmark.
+    GistBench {
+        /// Output directory for `highdim_gist.{json,csv}`.
+        #[arg(long, default_value = "paper/data")]
+        output_dir: PathBuf,
+        /// Local GIST-1M cache directory.
+        #[arg(long, default_value = DEFAULT_GIST1M_DIR)]
+        gist_dir: PathBuf,
+        /// Optional cap on base vectors (omit for full 1,000,000).
+        #[arg(long)]
+        base_limit: Option<usize>,
+        /// Number of evaluation queries.
+        #[arg(long, default_value_t = 100)]
+        queries: usize,
+        /// IVF cluster count.
+        #[arg(long, default_value_t = 2048)]
+        clusters: u32,
+        /// K-Means iterations.
+        #[arg(long, default_value_t = 8)]
+        max_iters: usize,
+        /// Synthetic RTT in ms.
+        #[arg(long, default_value_t = 40)]
+        synthetic_rtt_ms: u64,
+    },
+    /// Run BEIR real-world hybrid (768d dense + BM25 + RRF) benchmark with real qrels.
+    BeirHybrid {
+        /// Output directory for `beir_fiqa_hybrid.{json,csv}`.
+        #[arg(long, default_value = "paper/data")]
+        output_dir: PathBuf,
+        /// Prepared BEIR directory (`corpus_embedded.jsonl`, `queries_embedded.jsonl`, `qrels_test.tsv`).
+        #[arg(long, default_value = DEFAULT_BEIR_FIQA_DIR)]
+        data_dir: PathBuf,
+        /// Logical dataset name.
+        #[arg(long, default_value = "beir_fiqa_768d")]
+        dataset_name: String,
+        /// IVF cluster count.
+        #[arg(long, default_value_t = 256)]
+        clusters: u32,
+        /// Optional cap on evaluated qrel queries (omit to evaluate all).
+        #[arg(long)]
+        max_eval_queries: Option<usize>,
+        /// Number of stratified queries measured in Cold mode for latency/byte telemetry.
+        #[arg(long, default_value_t = 100)]
+        cold_latency_queries: usize,
+        /// Number of stratified queries for the 768d vector-only ANN sweep.
+        #[arg(long, default_value_t = 100)]
+        ann_sweep_queries: usize,
+        /// Synthetic RTT in ms.
+        #[arg(long, default_value_t = 40)]
+        synthetic_rtt_ms: u64,
+    },
+    /// Run Ablation 1: Quantization & FWHT Rotation (`128d` SIFT-1M and optional high-dim).
+    AblationQuant {
+        /// Output directory for `ablations_quantization.{json,csv}`.
+        #[arg(long, default_value = "paper/data")]
+        output_dir: PathBuf,
+        /// Local SIFT-1M cache directory.
+        #[arg(long, default_value = DEFAULT_SIFT1M_DIR)]
+        sift_dir: PathBuf,
+        /// SIFT-1M base vector limit.
+        #[arg(long, default_value_t = 200_000)]
+        sift_base_limit: usize,
+        /// SIFT-1M cluster count.
+        #[arg(long, default_value_t = 1024)]
+        sift_clusters: u32,
+        /// SIFT-1M query count.
+        #[arg(long, default_value_t = 500)]
+        sift_queries: usize,
+        /// Optional high-dim `.fvecs` base file (e.g. GIST-1M `gist_base.fvecs`).
+        #[arg(long)]
+        highdim_fvecs: Option<PathBuf>,
+        /// Optional high-dim `.fvecs` query file.
+        #[arg(long)]
+        highdim_queries: Option<PathBuf>,
+        /// Optional high-dim `.ivecs` ground truth file.
+        #[arg(long)]
+        highdim_gt: Option<PathBuf>,
+        /// High-dim distance metric.
+        #[arg(long, value_enum, default_value_t = CliMetric::L2)]
+        highdim_metric: CliMetric,
+        /// Logical name for the high-dim dataset.
+        #[arg(long, default_value = "gist_960d")]
+        highdim_name: String,
+        /// Optional high-dim base vector limit.
+        #[arg(long)]
+        highdim_base_limit: Option<usize>,
+        /// High-dim cluster count.
+        #[arg(long, default_value_t = 512)]
+        highdim_clusters: u32,
+        /// High-dim query count.
+        #[arg(long, default_value_t = 200)]
+        highdim_queries_limit: usize,
+    },
+    /// Run Ablation 2: NVMe Cache Chunk Size (`64 KiB` vs `128 KiB` vs `256 KiB`).
+    AblationChunk {
+        /// Output directory for `ablations_chunk_size.{json,csv}`.
+        #[arg(long, default_value = "paper/data")]
+        output_dir: PathBuf,
+        /// Local SIFT-1M cache directory.
+        #[arg(long, default_value = DEFAULT_SIFT1M_DIR)]
+        sift_dir: PathBuf,
+        /// SIFT-1M base vector limit.
+        #[arg(long, default_value_t = 500_000)]
+        base_limit: usize,
+        /// IVF cluster count.
+        #[arg(long, default_value_t = 2048)]
+        clusters: u32,
+        /// `n_probe` operating point.
+        #[arg(long, default_value_t = 32)]
+        n_probe: usize,
+        /// BQ oversample factor.
+        #[arg(long, default_value_t = 12)]
+        bq_oversample: usize,
+        /// Independent repeats.
+        #[arg(long, default_value_t = 3)]
+        repeats: usize,
+        /// Warm NVMe queries per repeat.
+        #[arg(long, default_value_t = 500)]
+        warm_queries: usize,
+        /// Cold queries per repeat.
+        #[arg(long, default_value_t = 100)]
+        cold_queries: usize,
+        /// Synthetic RTT in ms.
+        #[arg(long, default_value_t = 40)]
+        synthetic_rtt_ms: u64,
+    },
+    /// Run Ablation 3: Filter Selectivity & Wave-1 Cluster Pruning (`50%`, `10%`, `1%`, `0.1%`).
+    AblationFilter {
+        /// Output directory for `ablations_filter_selectivity.{json,csv}`.
+        #[arg(long, default_value = "paper/data")]
+        output_dir: PathBuf,
+        /// Local SIFT-1M cache directory.
+        #[arg(long, default_value = DEFAULT_SIFT1M_DIR)]
+        sift_dir: PathBuf,
+        /// Document count.
+        #[arg(long, default_value_t = 200_000)]
+        doc_count: usize,
+        /// IVF cluster count.
+        #[arg(long, default_value_t = 1024)]
+        clusters: u32,
+        /// Evaluation queries per selectivity point.
+        #[arg(long, default_value_t = 100)]
+        queries: usize,
+        /// Independent repeats.
+        #[arg(long, default_value_t = 3)]
+        repeats: usize,
+        /// Base `n_probe` before dynamic expansion.
+        #[arg(long, default_value_t = 16)]
+        base_n_probe: usize,
+        /// BQ oversample factor.
+        #[arg(long, default_value_t = 12)]
+        bq_oversample: usize,
+        /// Synthetic RTT in ms.
+        #[arg(long, default_value_t = 40)]
+        synthetic_rtt_ms: u64,
+    },
+    /// Run statistically rigorous multi-repeat TEXMEX SIFT-1M sweeps (1,000 Warm/Hot & 100 Cold x 3 repeats).
+    Sift1mMultirepeat {
+        /// Output directory for `sift1m_multirepeat.{json,csv}`.
+        #[arg(long, default_value = "paper/data")]
+        output_dir: PathBuf,
+        /// Local SIFT-1M cache directory.
+        #[arg(long, default_value = DEFAULT_SIFT1M_DIR)]
+        sift_dir: PathBuf,
+        /// Optional cap on base vectors (omit for full 1,000,000).
+        #[arg(long)]
+        base_limit: Option<usize>,
+        /// IVF cluster count.
+        #[arg(long, default_value_t = 2048)]
+        clusters: u32,
+        /// Queries per Warm NVMe and Hot RAM repeat.
+        #[arg(long, default_value_t = 1_000)]
+        warm_hot_queries: usize,
+        /// Stratified queries per Cold repeat.
+        #[arg(long, default_value_t = 100)]
+        cold_queries: usize,
+        /// Independent repeats.
+        #[arg(long, default_value_t = 3)]
+        repeats: usize,
+        /// Synthetic RTT in ms.
+        #[arg(long, default_value_t = 40)]
+        synthetic_rtt_ms: u64,
     },
 }
 
@@ -806,6 +1062,417 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             println!(
                 "Outputs written to {}/v07_real_bench.{{csv,json,md}}, v07_bq_comparison.{{csv,json}}, and v07_spfresh_wa.{{csv,json}}",
+                output_dir.display(),
+            );
+        }
+        Commands::CloudBench {
+            backend,
+            env_file,
+            output_dir,
+            sift_dir,
+            doc_count,
+            clusters,
+            queries,
+            cold_repeats,
+            cas_writers,
+            cas_total_ops,
+            spfresh_docs,
+            spfresh_clusters,
+            spfresh_rounds,
+            upload_concurrency,
+            no_cleanup,
+        } => {
+            let cloud_backend: CloudBackend = backend.into();
+            let config = CloudBenchConfig {
+                backend: cloud_backend,
+                env_file,
+                sift_dir,
+                doc_count,
+                clusters,
+                queries,
+                cold_repeats,
+                cas_writers,
+                cas_total_ops,
+                spfresh_docs,
+                spfresh_clusters,
+                spfresh_rounds,
+                upload_concurrency,
+                cleanup: !no_cleanup,
+                ..Default::default()
+            };
+            let report = run_cloud_benchmark(config).await?;
+            write_cloud_outputs(&report, &output_dir, cloud_backend.as_str())?;
+            println!(
+                "=== Real-Cloud Benchmark Complete ({}) ===",
+                cloud_backend.as_str()
+            );
+            println!(
+                "[CONNECTIVITY] ok={} get={:.1}ms range={:.1}ms put_nx={:.1}ms cas_match={:.1}ms",
+                report.connectivity.all_passed,
+                report.connectivity.get_ms,
+                report.connectivity.get_range_ms,
+                report.connectivity.put_if_not_exists_ms,
+                report.connectivity.put_if_match_ms,
+            );
+            for cas in &report.cas_results {
+                println!(
+                    "[CAS {}] ops={} elapsed={:.1}ms {:.1} ops/s | segs={} amp={:.2}x | conflicts={} | p50={:.1}ms p95={:.1}ms p99={:.1}ms | lost={} viol={}",
+                    cas.scenario,
+                    cas.total_ops,
+                    cas.elapsed_ms,
+                    cas.ops_per_sec,
+                    cas.wal_segments_written,
+                    cas.group_commit_amp_ratio,
+                    cas.cas_conflict_count,
+                    cas.p50_ms,
+                    cas.p95_ms,
+                    cas.p99_ms,
+                    cas.lost_writes,
+                    cas.immutability_violations,
+                );
+            }
+            for s in &report.sift_sweeps {
+                println!(
+                    "[SWEEP np={:>2}] Recall@10={:.4} | Cold p50/p95/p99={:.1}/{:.1}/{:.1}ms | Warm(E)={:.2}ms Warm(S)={:.1}ms | Hot(E)={:.2}ms Hot(S)={:.1}ms | bq_full={} pst_full={} viol={}",
+                    s.n_probe,
+                    s.recall_at_10,
+                    s.cold_p50_ms,
+                    s.cold_p95_ms,
+                    s.cold_p99_ms,
+                    s.warm_nvme_eventual_p50_ms,
+                    s.warm_nvme_strong_p50_ms,
+                    s.hot_ram_eventual_p50_ms,
+                    s.hot_ram_strong_p50_ms,
+                    s.bq_full_get_count,
+                    s.postings_full_get_count,
+                    s.immutability_violations,
+                );
+            }
+            let sp = &report.spfresh;
+            println!(
+                "[SPFRESH] docs={} K={} rounds={} | kmeans={} | WA/rd={:.2}% (cum={:.2}%) | reused={} rewritten={} | Recall@10={:.4} | bq_full={} pst_full={} viol={}",
+                sp.initial_docs,
+                sp.initial_clusters,
+                sp.rounds,
+                sp.global_kmeans_runs,
+                sp.write_amplification_pct,
+                sp.write_amplification_cumulative_pct,
+                sp.clusters_reused,
+                sp.clusters_rewritten,
+                sp.post_update_recall_at_10,
+                sp.bq_full_get_count,
+                sp.postings_full_get_count,
+                sp.immutability_violations,
+            );
+            println!(
+                "[CLEANUP] enabled={} deleted={} remaining={}",
+                report.cleanup.enabled,
+                report.cleanup.deleted_objects,
+                report.cleanup.remaining_objects,
+            );
+            println!(
+                "Outputs written to {}/real_cloud_{}.{{json,csv}}",
+                output_dir.display(),
+                cloud_backend.as_str(),
+            );
+        }
+        Commands::GistBench {
+            output_dir,
+            gist_dir,
+            base_limit,
+            queries,
+            clusters,
+            max_iters,
+            synthetic_rtt_ms,
+        } => {
+            let config = GistBenchConfig {
+                gist_dir,
+                base_limit,
+                queries,
+                clusters,
+                max_iters,
+                synthetic_rtt_ms,
+                ..Default::default()
+            };
+            let report = run_gist_benchmark(config).await?;
+            write_gist_outputs(&report, &output_dir)?;
+            println!(
+                "=== GIST-1M (960d L2) Complete (docs={}, K={}, build={:.1}ms, BQ compression={:.2}x storage / {:.2}x code) ===",
+                report.doc_count,
+                report.actual_clusters,
+                report.index_build_ms,
+                report.compression.storage_compression_ratio,
+                report.compression.code_compression_ratio,
+            );
+            for p in &report.sweeps {
+                println!(
+                    "[{:<13} np={:>2} os={:>2}x] Recall@10={:.4} | Cold={:.1}ms Warm={:.2}ms Hot={:.2}ms | bq={:.2}% pst={:.2}% | full(bq/pst)={}/{} viol={}",
+                    p.sweep_kind,
+                    p.n_probe,
+                    p.bq_oversample,
+                    p.recall_at_10,
+                    p.cold_p50_ms,
+                    p.warm_nvme_p50_ms,
+                    p.hot_ram_p50_ms,
+                    p.bq_pct_read,
+                    p.postings_pct_read,
+                    p.bq_full_get_count,
+                    p.postings_full_get_count,
+                    p.immutability_violations,
+                );
+            }
+            println!(
+                "Outputs written to {}/highdim_gist.{{json,csv}}",
+                output_dir.display(),
+            );
+        }
+        Commands::BeirHybrid {
+            output_dir,
+            data_dir,
+            dataset_name,
+            clusters,
+            max_eval_queries,
+            cold_latency_queries,
+            ann_sweep_queries,
+            synthetic_rtt_ms,
+        } => {
+            let config = BeirHybridConfig {
+                data_dir,
+                dataset_name,
+                clusters,
+                max_eval_queries,
+                cold_latency_queries,
+                ann_sweep_queries,
+                synthetic_rtt_ms,
+                ..Default::default()
+            };
+            let report = run_beir_hybrid_benchmark(config).await?;
+            write_beir_hybrid_outputs(&report, &output_dir)?;
+            println!(
+                "=== BEIR Hybrid Complete (docs={}, dim={}, K={}, eval_q={}) ===",
+                report.corpus_docs,
+                report.vector_dim,
+                report.actual_clusters,
+                report.evaluated_qrel_queries,
+            );
+            for m in &report.retrieval_modes {
+                println!(
+                    "[{:<24} np={:>2}] NDCG@10={:.4} MRR@10={:.4} Recall@10={:.4} | Cold={:.1}ms Warm={:.2}ms Hot={:.2}ms | viol={}",
+                    m.mode,
+                    m.n_probe,
+                    m.ndcg_at_10,
+                    m.mrr_at_10,
+                    m.recall_at_10,
+                    m.cold_p50_ms,
+                    m.warm_nvme_p50_ms,
+                    m.hot_ram_p50_ms,
+                    m.immutability_violations,
+                );
+            }
+            println!(
+                "Outputs written to {}/beir_fiqa_hybrid.{{json,csv}}",
+                output_dir.display(),
+            );
+        }
+        Commands::AblationQuant {
+            output_dir,
+            sift_dir,
+            sift_base_limit,
+            sift_clusters,
+            sift_queries,
+            highdim_fvecs,
+            highdim_queries,
+            highdim_gt,
+            highdim_metric,
+            highdim_name,
+            highdim_base_limit,
+            highdim_clusters,
+            highdim_queries_limit,
+        } => {
+            let config = QuantAblationConfig {
+                output_dir: output_dir.clone(),
+                sift_dir,
+                sift_base_limit,
+                sift_clusters,
+                sift_queries,
+                highdim_fvecs,
+                highdim_queries,
+                highdim_gt,
+                highdim_metric: highdim_metric.into(),
+                highdim_name,
+                highdim_base_limit,
+                highdim_clusters,
+                highdim_queries_limit,
+                ..Default::default()
+            };
+            let report = run_ablation_quantization(config).await?;
+            println!(
+                "=== Ablation 1 (Quantization & Rotation) Complete ({} rows) ===",
+                report.points.len()
+            );
+            for p in &report.points {
+                println!(
+                    "[{} {}d {:<22} np={:>2} os={:>2}x] Recall@10={:.4} | Hot={:.2}ms | pst={:.2}%",
+                    p.dataset,
+                    p.dim,
+                    p.mode,
+                    p.n_probe,
+                    p.bq_oversample,
+                    p.recall_at_10,
+                    p.hot_p50_ms,
+                    p.postings_pct_read,
+                );
+            }
+            println!(
+                "Outputs written to {}/ablations_quantization.{{json,csv}}",
+                output_dir.display(),
+            );
+        }
+        Commands::AblationChunk {
+            output_dir,
+            sift_dir,
+            base_limit,
+            clusters,
+            n_probe,
+            bq_oversample,
+            repeats,
+            warm_queries,
+            cold_queries,
+            synthetic_rtt_ms,
+        } => {
+            let config = ChunkAblationConfig {
+                output_dir: output_dir.clone(),
+                sift_dir,
+                base_limit,
+                clusters,
+                n_probe,
+                bq_oversample,
+                repeats,
+                warm_queries,
+                cold_queries,
+                synthetic_rtt_ms,
+                ..Default::default()
+            };
+            let report = run_ablation_chunk_size(config).await?;
+            println!(
+                "=== Ablation 2 (NVMe Chunk Size) Complete ({} rows) ===",
+                report.points.len()
+            );
+            for p in &report.points {
+                println!(
+                    "[chunk={:>3}KiB] Warm p50={:.2}+/-{:.2}ms p99={:.2}ms | Cold p50={:.1}ms | GETs={:.1} | byte_amp={:.2}x | files={}",
+                    p.chunk_size_kib,
+                    p.warm_nvme_p50_ms,
+                    p.warm_nvme_p50_std_ms,
+                    p.warm_nvme_p99_ms,
+                    p.cold_p50_ms,
+                    p.avg_obj_get_ranges_per_cold_query,
+                    p.byte_read_amplification,
+                    p.nvme_chunk_files_created,
+                );
+            }
+            println!(
+                "Outputs written to {}/ablations_chunk_size.{{json,csv}}",
+                output_dir.display(),
+            );
+        }
+        Commands::AblationFilter {
+            output_dir,
+            sift_dir,
+            doc_count,
+            clusters,
+            queries,
+            repeats,
+            base_n_probe,
+            bq_oversample,
+            synthetic_rtt_ms,
+        } => {
+            let config = FilterAblationConfig {
+                output_dir: output_dir.clone(),
+                sift_dir,
+                doc_count,
+                clusters,
+                queries,
+                repeats,
+                base_n_probe,
+                bq_oversample,
+                synthetic_rtt_ms,
+                ..Default::default()
+            };
+            let report = run_ablation_filter_selectivity(config).await?;
+            println!(
+                "=== Ablation 3 (Filter Selectivity) Complete ({} rows) ===",
+                report.points.len()
+            );
+            for p in &report.points {
+                println!(
+                    "[{:<10} sel={:>5.1}%] Recall@10={:.4} | pruned={}/{} ({:.1}%) | probed={:.1} | pst={:.2}% | Warm={:.2}ms Hot={:.2}ms",
+                    p.distribution,
+                    p.selectivity_pct,
+                    p.recall_at_10,
+                    p.clusters_pruned_wave1,
+                    p.total_clusters,
+                    p.pruned_pct,
+                    p.clusters_probed,
+                    p.postings_pct_read,
+                    p.warm_p50_ms,
+                    p.hot_p50_ms,
+                );
+            }
+            println!(
+                "Outputs written to {}/ablations_filter_selectivity.{{json,csv}}",
+                output_dir.display(),
+            );
+        }
+        Commands::Sift1mMultirepeat {
+            output_dir,
+            sift_dir,
+            base_limit,
+            clusters,
+            warm_hot_queries,
+            cold_queries,
+            repeats,
+            synthetic_rtt_ms,
+        } => {
+            let config = SiftMultiRepeatConfig {
+                output_dir: output_dir.clone(),
+                sift_dir,
+                base_limit,
+                clusters,
+                warm_hot_queries,
+                cold_queries,
+                repeats,
+                synthetic_rtt_ms,
+                ..Default::default()
+            };
+            let report = run_sift1m_multirepeat(config).await?;
+            println!(
+                "=== SIFT-1M Multi-Repeat Complete (docs={}, K={}, build={:.1}s, disk={:.1}MiB, peak_rss_build={:.1}MiB, serve={:.1}MiB) ===",
+                report.doc_count,
+                report.clusters,
+                report.index_build_s,
+                report.total_index_bytes as f64 / (1024.0 * 1024.0),
+                report.peak_rss_build_mib,
+                report.peak_rss_serve_mib,
+            );
+            for p in &report.points {
+                println!(
+                    "[{:<13} np={:>2} os={:>2}x] Recall@10={:.4} | Cold={:.1}+/-{:.1}ms | Warm={:.2}+/-{:.2}ms | Hot={:.2}+/-{:.2}ms (QPS={:.1})",
+                    p.sweep_kind,
+                    p.n_probe,
+                    p.bq_oversample,
+                    p.recall_at_10,
+                    p.cold_p50_ms,
+                    p.cold_p50_std_ms,
+                    p.warm_nvme_p50_ms,
+                    p.warm_nvme_p50_std_ms,
+                    p.hot_ram_p50_ms,
+                    p.hot_ram_p50_std_ms,
+                    p.hot_ram_qps,
+                );
+            }
+            println!(
+                "Outputs written to {}/sift1m_multirepeat.{{json,csv}}",
                 output_dir.display(),
             );
         }

@@ -10,10 +10,12 @@ pub mod spfresh;
 
 pub use bq::{
     padded_bits_for_dim, BqClusterBlock, BqClusterBlockSlice, BqCodesFile, BqCodesHeader,
-    BqCodesSlice, EncodedBqCodes, Query4BitPlanes, RabitqRotator, DEFAULT_ROTATION_SEED,
+    BqCodesSlice, BqScoringMode, EncodedBqCodes, Query4BitPlanes, RabitqRotator,
+    DEFAULT_ROTATION_SEED,
 };
 pub use builder::{
-    build_ivf_index, build_ivf_index_with_bq, build_sharded_ivf_index, BuiltIvfIndex,
+    build_ivf_index, build_ivf_index_with_bq, build_ivf_index_with_bq_options,
+    build_sharded_ivf_index, build_sharded_ivf_index_with_options, BuiltIvfIndex,
     BuiltShardedIvfIndex, IndexDocument, ShardedObjectUpload,
 };
 pub use format::{
@@ -1441,5 +1443,165 @@ mod tests {
         assert!(res.hits.iter().any(|h| h.doc_id == "inc-doc-1"));
         assert!(res.hits.iter().any(|h| h.doc_id == "inc-doc-2"));
         assert_eq!(store.immutability_violations(), 0);
+    }
+
+    #[test]
+    fn rabitq_rotator_no_rotation_performs_identity_zero_pad() {
+        let dim = 10usize;
+        let rot = RabitqRotator::new_with_rotation(dim, DEFAULT_ROTATION_SEED, false).unwrap();
+        assert!(!rot.rotation_enabled());
+        assert_eq!(rot.padded_bits(), 64);
+
+        let input: Vec<f32> = (0..dim).map(|i| (i as f32) - 4.5).collect();
+        let mut out = vec![99.0f32; 64];
+        rot.rotate_into(&input, &mut out);
+        assert_eq!(&out[..dim], &input[..]);
+        assert!(out[dim..].iter().all(|&v| v == 0.0));
+
+        let (q_code, q_norm, q_corr) = rot.quantize_query_1bit(&input);
+        assert_eq!(q_code.len(), 1);
+        assert!(q_norm > 0.0);
+        assert!(q_corr > 0.0 && q_corr <= 1.0);
+        // Negative inputs (0..=4) have bit 0; positive inputs (5..=9) have bit 1.
+        for j in 0..5 {
+            assert_eq!((q_code[0] >> j) & 1, 0);
+        }
+        for j in 5..10 {
+            assert_eq!((q_code[0] >> j) & 1, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn bq_scoring_modes_all_three_work_and_default_unchanged() {
+        let dim = 64usize;
+        let n = 600usize;
+        let docs = sample_docs(n, dim, 16, 20261207);
+
+        for metric in [
+            DistanceMetric::Cosine,
+            DistanceMetric::L2,
+            DistanceMetric::DotProduct,
+        ] {
+            let cfg = IvfBuildConfig {
+                cluster_count: Some(16),
+                max_iters: 15,
+                seed: 42,
+            };
+            let built_rot = build_sharded_ivf_index_with_options(
+                "bq_modes",
+                &docs,
+                dim,
+                metric,
+                cfg,
+                true,
+                DEFAULT_ROTATION_SEED,
+                true,
+            )
+            .unwrap();
+            let built_norot = build_sharded_ivf_index_with_options(
+                "bq_modes_norot",
+                &docs,
+                dim,
+                metric,
+                cfg,
+                true,
+                DEFAULT_ROTATION_SEED,
+                false,
+            )
+            .unwrap();
+
+            let store = Arc::new(InMemoryObjectStore::new());
+            let prefix_rot = "namespaces/bq_modes/indexes/idx1";
+            store
+                .put_if_not_exists(
+                    &index_file_key(prefix_rot, "centroids.bin"),
+                    built_rot.centroids_bytes.clone(),
+                )
+                .await
+                .unwrap();
+            for obj in &built_rot.objects_to_upload {
+                store
+                    .put_if_not_exists(&obj.key, obj.bytes.clone())
+                    .await
+                    .unwrap();
+            }
+            let ptr_rot = IndexPointer {
+                index_id: "idx1".to_string(),
+                prefix: prefix_rot.to_string(),
+                indexed_wal_seq: 1,
+                doc_count: built_rot.doc_count,
+                cluster_count: built_rot.cluster_count,
+            };
+
+            let prefix_norot = "namespaces/bq_modes_norot/indexes/idx1";
+            store
+                .put_if_not_exists(
+                    &index_file_key(prefix_norot, "centroids.bin"),
+                    built_norot.centroids_bytes.clone(),
+                )
+                .await
+                .unwrap();
+            for obj in &built_norot.objects_to_upload {
+                store
+                    .put_if_not_exists(&obj.key, obj.bytes.clone())
+                    .await
+                    .unwrap();
+            }
+            let ptr_norot = IndexPointer {
+                index_id: "idx1".to_string(),
+                prefix: prefix_norot.to_string(),
+                indexed_wal_seq: 1,
+                doc_count: built_norot.doc_count,
+                cluster_count: built_norot.cluster_count,
+            };
+
+            let reader_default = IvfIndexReader::new(Arc::clone(&store)).with_bq_oversample(12);
+            assert_eq!(
+                reader_default.bq_scoring_mode(),
+                BqScoringMode::FwhtAsymmetric4Bit
+            );
+            let reader_asym = IvfIndexReader::new(Arc::clone(&store))
+                .with_bq_oversample(12)
+                .with_bq_scoring_mode(BqScoringMode::FwhtAsymmetric4Bit);
+            let reader_sym = IvfIndexReader::new(Arc::clone(&store))
+                .with_bq_oversample(12)
+                .with_bq_scoring_mode(BqScoringMode::FwhtSymmetric1Bit);
+            let reader_norot = IvfIndexReader::new(Arc::clone(&store))
+                .with_bq_oversample(12)
+                .with_bq_scoring_mode(BqScoringMode::NoRotationSymmetric1Bit);
+
+            let query = &docs[0].vector;
+            let res_def = reader_default
+                .search_vector_with_stats(&ptr_rot, query, 10, 6, None)
+                .await
+                .unwrap();
+            let res_asym = reader_asym
+                .search_vector_with_stats(&ptr_rot, query, 10, 6, None)
+                .await
+                .unwrap();
+            let res_sym = reader_sym
+                .search_vector_with_stats(&ptr_rot, query, 10, 6, None)
+                .await
+                .unwrap();
+            let res_norot = reader_norot
+                .search_vector_with_stats(&ptr_norot, query, 10, 6, None)
+                .await
+                .unwrap();
+
+            assert_eq!(res_def.hits, res_asym.hits);
+            assert_eq!(res_asym.hits.len(), 10);
+            assert_eq!(res_sym.hits.len(), 10);
+            assert_eq!(res_norot.hits.len(), 10);
+            if matches!(metric, DistanceMetric::Cosine | DistanceMetric::L2) {
+                assert_eq!(res_asym.hits[0].doc_id, docs[0].doc_id);
+            } else {
+                let mut truth: Vec<(String, f32)> = docs
+                    .iter()
+                    .map(|d| (d.doc_id.clone(), score_vector(metric, query, &d.vector)))
+                    .collect();
+                truth.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                assert_eq!(res_asym.hits[0].doc_id, truth[0].0);
+            }
+        }
     }
 }
