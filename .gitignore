@@ -1,0 +1,37 @@
+# Internal design docs, frozen agent specs, writeup journal & raw bench outputs
+/docs/
+DESIGN.md
+WRITEUP_LOG.md
+TEAMWORK_PROMPT.md
+BLOG_WRITEUP_DRAFT.md
+spec_*.md
+
+# Rust / Cargo build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local runtime data, caches, MinIO volumes & profiling outputs
+/.floe-data/
+/minio-data/
+*.prof
+*.profraw
+*.profdata
+flamegraph.svg
+perf.data*
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# OS & Editor files
+.DS_Store
+.AppleDouble
+.LSOverride
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.env
+.env.local

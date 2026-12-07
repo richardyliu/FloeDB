@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/floe-core",
+    "crates/floe-storage",
+    "crates/floe-wal",
+    "crates/floe-cache",
+    "crates/floe-index-vec",
+    "crates/floe-index-fts",
+    "crates/floe-filter",
+    "crates/floe-indexer",
+    "crates/floe-query",
+    "crates/floe-router",
+    "crates/floe-server",
+    "crates/floe-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal workspace crates
+floe-core = { path = "crates/floe-core" }
+floe-storage = { path = "crates/floe-storage" }
+floe-wal = { path = "crates/floe-wal" }
+floe-cache = { path = "crates/floe-cache" }
+floe-index-vec = { path = "crates/floe-index-vec" }
+floe-index-fts = { path = "crates/floe-index-fts" }
+floe-filter = { path = "crates/floe-filter" }
+floe-indexer = { path = "crates/floe-indexer" }
+floe-query = { path = "crates/floe-query" }
+floe-router = { path = "crates/floe-router" }
+floe-server = { path = "crates/floe-server" }
+
+# Approved core & minimal ecosystem crates (NO external search/vector engines)
+tokio = { version = "1", features = ["full"] }
+object_store = { version = "0.14", features = ["aws", "fs"] }
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytes = "1"
+roaring = "0.12"
+rayon = "1"
+rand = "0.10"
+rand_chacha = "0.10"
+ulid = "3"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", features = ["json"] }
+criterion = { version = "0.8", features = ["async_tokio"] }
+proptest = "1"
+async-trait = "0.1"
+futures = "0.3"
+parking_lot = "0.12"
+dashmap = "6"
+tempfile = "3"

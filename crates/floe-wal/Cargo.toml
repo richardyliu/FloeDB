@@ -1,0 +1,20 @@
+[package]
+name = "floe-wal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+floe-core.workspace = true
+floe-storage.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,91 @@
+services:
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: floeadmin
+      MINIO_ROOT_PASSWORD: floeadminpassword
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 floeadmin floeadminpassword &&
+      mc mb --ignore-existing local/floe-bucket
+      "
+
+  floe-node-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    command:
+      - --mode=http
+      - --bind=0.0.0.0:8080
+      - --storage=s3
+      - --s3-endpoint=http://minio:9000
+      - --s3-bucket=floe-bucket
+      - --s3-region=us-east-1
+      - --s3-access-key=floeadmin
+      - --s3-secret-key=floeadminpassword
+      - --nvme-dir=/var/lib/floe/nvme
+      - --ram-cache-mb=256
+      - --nvme-cache-mb=1024
+    ports:
+      - "8081:8080"
+    volumes:
+      - floe-nvme-1:/var/lib/floe/nvme
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  floe-node-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    command:
+      - --mode=http
+      - --bind=0.0.0.0:8080
+      - --storage=s3
+      - --s3-endpoint=http://minio:9000
+      - --s3-bucket=floe-bucket
+      - --s3-region=us-east-1
+      - --s3-access-key=floeadmin
+      - --s3-secret-key=floeadminpassword
+      - --nvme-dir=/var/lib/floe/nvme
+      - --ram-cache-mb=256
+      - --nvme-cache-mb=1024
+    ports:
+      - "8082:8080"
+    volumes:
+      - floe-nvme-2:/var/lib/floe/nvme
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  minio-data:
+  floe-nvme-1:
+  floe-nvme-2:

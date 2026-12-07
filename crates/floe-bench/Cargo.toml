@@ -1,0 +1,37 @@
+[package]
+name = "floe-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+clap.workspace = true
+floe-cache.workspace = true
+floe-core.workspace = true
+floe-filter.workspace = true
+floe-index-fts.workspace = true
+floe-index-vec.workspace = true
+floe-indexer.workspace = true
+floe-query.workspace = true
+floe-router.workspace = true
+floe-storage.workspace = true
+floe-wal.workspace = true
+futures.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rayon.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+bytes.workspace = true
+criterion.workspace = true
+floe-server.workspace = true
+proptest.workspace = true

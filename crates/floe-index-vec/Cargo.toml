@@ -1,0 +1,28 @@
+[package]
+name = "floe-index-vec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+floe-cache.workspace = true
+floe-core.workspace = true
+floe-storage.workspace = true
+futures.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rayon.workspace = true
+roaring.workspace = true
+serde_json.workspace = true
+ulid.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[[bench]]
+name = "simd_bench"
+harness = false

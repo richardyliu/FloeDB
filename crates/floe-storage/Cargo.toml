@@ -1,0 +1,20 @@
+[package]
+name = "floe-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+floe-core.workspace = true
+futures.workspace = true
+object_store.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

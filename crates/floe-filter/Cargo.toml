@@ -1,0 +1,23 @@
+[package]
+name = "floe-filter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+floe-cache.workspace = true
+floe-core.workspace = true
+floe-storage.workspace = true
+futures.workspace = true
+roaring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
+rand_chacha.workspace = true
+tempfile.workspace = true
