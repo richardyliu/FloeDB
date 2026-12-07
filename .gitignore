@@ -1,6 +1,8 @@
 # Internal design docs, agent guidelines, frozen specs, writeup journal & raw bench outputs
 /docs/
 AGENTS.md
+GEMINI.md
+CLAUDE.md
 DESIGN.md
 WRITEUP_LOG.md
 TEAMWORK_PROMPT.md
