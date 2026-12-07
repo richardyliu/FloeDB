@@ -1,5 +1,6 @@
-# Internal design docs, frozen agent specs, writeup journal & raw bench outputs
+# Internal design docs, agent guidelines, frozen specs, writeup journal & raw bench outputs
 /docs/
+AGENTS.md
 DESIGN.md
 WRITEUP_LOG.md
 TEAMWORK_PROMPT.md
