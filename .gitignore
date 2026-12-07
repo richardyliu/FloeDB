@@ -1,5 +1,6 @@
-# Internal design docs, agent guidelines, frozen specs, writeup journal & raw bench outputs
+# Internal design docs, arXiv paper drafts, agent guidelines, frozen specs & bench outputs
 /docs/
+/paper/
 AGENTS.md
 GEMINI.md
 CLAUDE.md
@@ -8,6 +9,8 @@ WRITEUP_LOG.md
 TEAMWORK_PROMPT.md
 BLOG_WRITEUP_DRAFT.md
 spec_*.md
+.env.bench
+.env.bench.*
 
 # Rust / Cargo build artifacts
 /target/
