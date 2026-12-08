@@ -20,6 +20,10 @@ use floe_bench::step4::{run_step4_benchmark, write_step4_outputs, Step4BenchConf
 use floe_bench::step5::{run_step5_benchmark, write_step5_outputs, Step5BenchConfig};
 use floe_bench::step6::{run_step6_benchmark, write_step6_outputs, Step6BenchConfig};
 use floe_bench::v07::{run_v07_real_benchmark, write_v07_outputs, V07BenchConfig};
+use floe_bench::v08::{
+    run_v08_hedge_bench, run_v08_spfresh_bench, run_v08_wal_bench, HedgeBenchConfig,
+    SpfreshBenchConfig, WalBenchConfig, DEFAULT_V08_OUTPUT_DIR,
+};
 use floe_core::DistanceMetric;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -139,7 +143,7 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         queries: usize,
         /// Cache chunk size in bytes.
-        #[arg(long, default_value_t = 128 * 1024)]
+        #[arg(long, default_value_t = 256 * 1024)]
         chunk_size: u64,
     },
     /// Run Step 4 (v0.4-spfresh-bq) BQ footprint, oversampling curve, and SPFresh streaming benchmarks.
@@ -313,6 +317,7 @@ enum Commands {
         no_cleanup: bool,
     },
     /// Run TEXMEX GIST-1M (960d L2) high-dimensional benchmark.
+    #[command(alias = "highdim-gist")]
     GistBench {
         /// Output directory for `highdim_gist.{json,csv}`.
         #[arg(long, default_value = "paper/data")]
@@ -320,14 +325,14 @@ enum Commands {
         /// Local GIST-1M cache directory.
         #[arg(long, default_value = DEFAULT_GIST1M_DIR)]
         gist_dir: PathBuf,
-        /// Optional cap on base vectors (omit for full 1,000,000).
-        #[arg(long)]
+        /// Optional cap on base vectors (default 200,000; pass `--base-limit 1000000` for full 1M).
+        #[arg(long, default_value = "200000")]
         base_limit: Option<usize>,
         /// Number of evaluation queries.
         #[arg(long, default_value_t = 100)]
         queries: usize,
         /// IVF cluster count.
-        #[arg(long, default_value_t = 2048)]
+        #[arg(long, default_value_t = 1024)]
         clusters: u32,
         /// K-Means iterations.
         #[arg(long, default_value_t = 8)]
@@ -494,6 +499,75 @@ enum Commands {
         /// Synthetic RTT in ms.
         #[arg(long, default_value_t = 40)]
         synthetic_rtt_ms: u64,
+    },
+    /// Run v0.8 cold range-read tail-hedging benchmark under 40ms synthetic RTT + straggler injection.
+    V08HedgeBench {
+        /// Output directory for `v08_hedge_bench.{json,csv}`.
+        #[arg(long, default_value = DEFAULT_V08_OUTPUT_DIR)]
+        output_dir: PathBuf,
+        /// Local SIFT-1M cache directory.
+        #[arg(long, default_value = DEFAULT_SIFT1M_DIR)]
+        sift_dir: PathBuf,
+        /// Number of indexed vectors.
+        #[arg(long, default_value_t = 100_000)]
+        doc_count: usize,
+        /// IVF cluster count.
+        #[arg(long, default_value_t = 512)]
+        clusters: u32,
+        /// Number of cold queries per mode.
+        #[arg(long, default_value_t = 100)]
+        queries: usize,
+        /// `n_probe` operating point.
+        #[arg(long, default_value_t = 32)]
+        n_probe: usize,
+        /// Synthetic RTT in ms.
+        #[arg(long, default_value_t = 40)]
+        synthetic_rtt_ms: u64,
+        /// Straggler injection probability in `[0, 1]`.
+        #[arg(long, default_value_t = 0.06)]
+        tail_probability: f64,
+        /// Injected straggler tail delay in ms.
+        #[arg(long, default_value_t = 250)]
+        tail_delay_ms: u64,
+    },
+    /// Run v0.8 pipelined 1-RTT vs unpipelined 2-RTT 16-writer WAL benchmark under 40ms synthetic RTT.
+    V08WalBench {
+        /// Output directory for `v08_wal_bench.{json,csv}`.
+        #[arg(long, default_value = DEFAULT_V08_OUTPUT_DIR)]
+        output_dir: PathBuf,
+        /// Number of concurrent writers.
+        #[arg(long, default_value_t = 16)]
+        writers: usize,
+        /// Sequential append operations issued by each writer.
+        #[arg(long, default_value_t = 16)]
+        ops_per_writer: usize,
+        /// Maximum ops per WAL batch (`2` ensures queued batches pipeline while prior batch commits).
+        #[arg(long, default_value_t = 2)]
+        max_batch_ops: usize,
+        /// Synthetic RTT in ms.
+        #[arg(long, default_value_t = 40)]
+        synthetic_rtt_ms: u64,
+    },
+    /// Run v0.8 selective-load SPFresh (200k SIFT, 3 rounds) and `doc_locator_map.bin` GC benchmark.
+    V08SpfreshBench {
+        /// Output directory for `v08_spfresh_bench.{json,csv}`.
+        #[arg(long, default_value = DEFAULT_V08_OUTPUT_DIR)]
+        output_dir: PathBuf,
+        /// Local SIFT-1M cache directory.
+        #[arg(long, default_value = DEFAULT_SIFT1M_DIR)]
+        sift_dir: PathBuf,
+        /// Initial vector count.
+        #[arg(long, default_value_t = 200_000)]
+        doc_count: usize,
+        /// Initial IVF cluster count.
+        #[arg(long, default_value_t = 1024)]
+        clusters: u32,
+        /// Incremental SPFresh compaction rounds.
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
+        /// Number of evaluation queries for post-update Recall@10.
+        #[arg(long, default_value_t = 30)]
+        queries: usize,
     },
 }
 
@@ -1473,6 +1547,149 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!(
                 "Outputs written to {}/sift1m_multirepeat.{{json,csv}}",
+                output_dir.display(),
+            );
+        }
+        Commands::V08HedgeBench {
+            output_dir,
+            sift_dir,
+            doc_count,
+            clusters,
+            queries,
+            n_probe,
+            synthetic_rtt_ms,
+            tail_probability,
+            tail_delay_ms,
+        } => {
+            let config = HedgeBenchConfig {
+                output_dir: output_dir.clone(),
+                sift_dir,
+                doc_count,
+                clusters,
+                queries,
+                n_probe,
+                synthetic_rtt_ms,
+                tail_probability,
+                tail_delay_ms,
+                ..Default::default()
+            };
+            let report = run_v08_hedge_bench(config).await?;
+            println!(
+                "=== v0.8 Hedge Bench Complete (dataset={}, p99_reduction={:.1}%) ===",
+                report.dataset, report.p99_reduction_pct
+            );
+            for r in [&report.unhedged, &report.hedged] {
+                println!(
+                    "[{:<8}] Recall@10={:.4} | Cold p50={:.1}ms p95={:.1}ms p99={:.1}ms | reqs={} hedges={} won={} extra={:.2}% | viol={}",
+                    r.mode,
+                    r.recall_at_10,
+                    r.cold_p50_ms,
+                    r.cold_p95_ms,
+                    r.cold_p99_ms,
+                    r.primary_requests,
+                    r.hedges_issued,
+                    r.hedges_won,
+                    r.extra_get_pct,
+                    r.immutability_violations,
+                );
+            }
+            println!(
+                "Outputs written to {}/v08_hedge_bench.{{json,csv}}",
+                output_dir.display(),
+            );
+        }
+        Commands::V08WalBench {
+            output_dir,
+            writers,
+            ops_per_writer,
+            max_batch_ops,
+            synthetic_rtt_ms,
+        } => {
+            let config = WalBenchConfig {
+                output_dir: output_dir.clone(),
+                writers,
+                ops_per_writer,
+                max_batch_ops,
+                synthetic_rtt_ms,
+                ..Default::default()
+            };
+            let report = run_v08_wal_bench(config).await?;
+            println!(
+                "=== v0.8 Pipelined WAL Bench Complete (speedup={:.2}x) ===",
+                report.throughput_speedup
+            );
+            for r in [&report.unpipelined, &report.pipelined] {
+                println!(
+                    "[{:<16}] ops={} batches={} pipelined={} | {:.1}ms ({:.1} ops/s) | p50={:.1}ms p99={:.1}ms | conflicts={} lost={} viol={}",
+                    r.mode,
+                    r.total_ops,
+                    r.batches_committed,
+                    r.pipelined_batches,
+                    r.elapsed_ms,
+                    r.ops_per_sec,
+                    r.p50_ms,
+                    r.p99_ms,
+                    r.cas_conflicts,
+                    r.lost_writes,
+                    r.immutability_violations,
+                );
+            }
+            println!(
+                "Outputs written to {}/v08_wal_bench.{{json,csv}}",
+                output_dir.display(),
+            );
+        }
+        Commands::V08SpfreshBench {
+            output_dir,
+            sift_dir,
+            doc_count,
+            clusters,
+            rounds,
+            queries,
+        } => {
+            let config = SpfreshBenchConfig {
+                output_dir: output_dir.clone(),
+                sift_dir,
+                doc_count,
+                clusters,
+                rounds,
+                queries,
+                ..Default::default()
+            };
+            let report = run_v08_spfresh_bench(config).await?;
+            println!(
+                "=== v0.8 SPFresh Selective Bench Complete (dataset={}, docs={}, K={}, post_Recall@10={:.4}) ===",
+                report.dataset, report.initial_docs, report.initial_clusters, report.post_update_recall_at_10
+            );
+            for r in &report.rounds {
+                println!(
+                    "[ROUND {}] +{} -{} | kmeans={} | prior_pst_read={:.2}% ({}/{}B) | WA={:.2}% | reused={} rewritten={} splits={} merges={} | viol={}",
+                    r.round,
+                    r.upserts,
+                    r.deletes,
+                    r.global_kmeans_runs,
+                    r.prior_pst_read_pct,
+                    r.prior_pst_bytes_read,
+                    r.total_pst_bytes,
+                    r.write_amplification_pct,
+                    r.clusters_reused,
+                    r.clusters_rewritten,
+                    r.splits_triggered,
+                    r.merges_triggered,
+                    r.immutability_violations,
+                );
+            }
+            println!(
+                "[GC AUDIT] deleted_locator_map={} deleted_idx={} deleted_clusters={} protected={} branch_verified={} viol={}",
+                report.gc_audit.deleted_locator_map_objects,
+                report.gc_audit.deleted_index_objects,
+                report.gc_audit.deleted_cluster_objects,
+                report.gc_audit.protected_objects,
+                report.gc_audit.branch_verified,
+                report.gc_audit.immutability_violations,
+            );
+            println!(
+                "Outputs written to {}/v08_spfresh_bench.{{json,csv}}",
                 output_dir.display(),
             );
         }

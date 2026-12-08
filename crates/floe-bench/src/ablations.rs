@@ -24,6 +24,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use floe_cache::{CacheLayer, TieredCacheConfig, TieredCacheObjectStore};
+use floe_core::codec::framing::extract_centroids_cluster_keys;
 use floe_core::{
     index_file_key, index_prefix, AttrValue, AttributeSchema, AttributeType, ConsistencyLevel,
     DistanceMetric, DocId, FilterExpr, FloeError, IndexMeta, IndexPointer, Manifest,
@@ -31,8 +32,8 @@ use floe_core::{
 };
 use floe_filter::{build_attrs_index, eval_filter, AttrClusterInput, FilterIndexReader};
 use floe_index_vec::{
-    build_sharded_ivf_index_with_options, fit_kmeans, BqScoringMode, IndexDocument, IvfBuildConfig,
-    StorageLayout, DEFAULT_ROTATION_SEED,
+    build_sharded_ivf_index_with_options, fit_kmeans, BqScoringMode, CentroidsFile, CentroidsSlice,
+    IndexDocument, IvfBuildConfig, StorageLayout, DEFAULT_ROTATION_SEED,
 };
 use floe_query::{FloeQueryEngine, QueryEngine};
 use floe_storage::{InstrumentedObjectStore, LatencyProfile, LocalFsObjectStore, ObjectStore};
@@ -154,6 +155,40 @@ async fn build_and_publish_sharded_index<S: ObjectStore>(
     bq_rotation_enabled: bool,
     build_attrs: bool,
 ) -> Result<(IndexPointer, IndexStorageSizes, f64, f64)> {
+    build_and_publish_sharded_index_inner(
+        store,
+        ns,
+        index_id,
+        idx_docs,
+        dim,
+        metric,
+        schema_attrs,
+        cluster_count,
+        max_iters,
+        seed,
+        bq_rotation_enabled,
+        build_attrs,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_and_publish_sharded_index_inner<S: ObjectStore>(
+    store: &Arc<S>,
+    ns: &str,
+    index_id: &str,
+    idx_docs: Vec<IndexDocument>,
+    dim: usize,
+    metric: DistanceMetric,
+    schema_attrs: BTreeMap<String, AttributeSchema>,
+    cluster_count: u32,
+    max_iters: usize,
+    seed: u64,
+    bq_rotation_enabled: bool,
+    build_attrs: bool,
+    fp32_shadow: Option<(&str, &str)>,
+) -> Result<(IndexPointer, IndexStorageSizes, f64, f64)> {
     let effective_k = (cluster_count as usize).min(idx_docs.len().max(1)) as u32;
     let ivf_cfg = IvfBuildConfig {
         cluster_count: Some(effective_k),
@@ -258,7 +293,7 @@ async fn build_and_publish_sharded_index<S: ObjectStore>(
         generation: 1,
         latest_wal_seq: 1,
         indexed_wal_seq: 1,
-        schema,
+        schema: schema.clone(),
         active_index: Some(ptr.clone()),
         parent_branch: None,
         wal_files: Vec::new(),
@@ -268,6 +303,41 @@ async fn build_and_publish_sharded_index<S: ObjectStore>(
 
     let engine = FloeQueryEngine::new(Arc::clone(store));
     engine.manifest_store().create_if_absent(&manifest).await?;
+
+    if let Some((fp32_ns, fp32_idx)) = fp32_shadow {
+        let fp32_prefix = index_prefix(fp32_ns, fp32_idx);
+        let fp32_cen_bytes = Bytes::from(built.centroids.encode_v2_fp32()?);
+        store
+            .put_if_not_exists(
+                &index_file_key(&fp32_prefix, "centroids.bin"),
+                fp32_cen_bytes,
+            )
+            .await?;
+        let fp32_ptr = IndexPointer {
+            index_id: fp32_idx.to_string(),
+            prefix: fp32_prefix,
+            indexed_wal_seq: 1,
+            doc_count: built.doc_count,
+            cluster_count: built.cluster_count,
+        };
+        let fp32_manifest = Manifest {
+            schema_version: 1,
+            namespace: fp32_ns.to_string(),
+            generation: 1,
+            latest_wal_seq: 1,
+            indexed_wal_seq: 1,
+            schema,
+            active_index: Some(fp32_ptr),
+            parent_branch: None,
+            wal_files: Vec::new(),
+            retained_indexes: Vec::new(),
+            retained_wals: Vec::new(),
+        };
+        engine
+            .manifest_store()
+            .create_if_absent(&fp32_manifest)
+            .await?;
+    }
 
     let build_s = t0.elapsed().as_secs_f64();
     let sizes = measure_index_storage_sizes(store.as_ref(), &ptr).await?;
@@ -368,7 +438,7 @@ impl Default for QuantAblationConfig {
             bq_oversample_sweep: vec![4, 8, 12, 16],
             top_k: 10,
             max_iters: 10,
-            chunk_size: 128 * 1024,
+            chunk_size: 256 * 1024,
             allow_sift_download: true,
         }
     }
@@ -882,6 +952,8 @@ pub struct ChunkAblationPoint {
 pub struct ChunkAblationReport {
     pub config: ChunkAblationConfig,
     pub points: Vec<ChunkAblationPoint>,
+    pub centroid_fp16_vs_fp32_recall_delta: f64,
+    pub v2_fp32_readable: bool,
 }
 
 /// Runs the NVMe cache chunk size ablation (`64 KiB`, `128 KiB`, `256 KiB`) on SIFT-1M
@@ -902,6 +974,8 @@ pub async fn run_ablation_chunk_size(config: ChunkAblationConfig) -> Result<Chun
 
     let data_dir = tempdir()?;
     let ns = "ablate_chunk_size";
+    let fp32_ns = "ablate_chunk_size_fp32";
+    let fp32_idx = "idx_chunk_fp32";
     let actual_clusters = {
         let idx_docs: Vec<IndexDocument> = dataset
             .doc_ids
@@ -916,7 +990,7 @@ pub async fn run_ablation_chunk_size(config: ChunkAblationConfig) -> Result<Chun
             .collect();
         let fs_store = LocalFsObjectStore::new(data_dir.path())?;
         let store = Arc::new(InstrumentedObjectStore::new(fs_store));
-        let (ptr, _, _, _) = build_and_publish_sharded_index(
+        let (ptr, _, _, _) = build_and_publish_sharded_index_inner(
             &store,
             ns,
             "idx_chunk",
@@ -929,6 +1003,7 @@ pub async fn run_ablation_chunk_size(config: ChunkAblationConfig) -> Result<Chun
             config.seed,
             true,
             false,
+            Some((fp32_ns, fp32_idx)),
         )
         .await?;
         ptr.cluster_count
@@ -1156,9 +1231,68 @@ pub async fn run_ablation_chunk_size(config: ChunkAblationConfig) -> Result<Chun
         });
     }
 
+    // Verify v2 FP32 centroids remain 100% readable and compare Recall@10 vs default FP16 centroids.
+    let (v2_fp32_readable, centroid_fp16_vs_fp32_recall_delta) = {
+        let fp32_cen_key = index_file_key(&index_prefix(fp32_ns, fp32_idx), "centroids.bin");
+        let fs_store = LocalFsObjectStore::new(data_dir.path())?;
+        let raw_fp32 = fs_store.get(&fp32_cen_key).await?.bytes;
+        let decoded_fp32 = CentroidsFile::decode(&fp32_cen_key, &raw_fp32)?;
+        let slice_fp32 = CentroidsSlice::decode(&fp32_cen_key, &raw_fp32)?;
+        let keys_fp32 = extract_centroids_cluster_keys(&fp32_cen_key, &raw_fp32)?;
+        let readable = decoded_fp32.format_version == 2
+            && !slice_fp32.is_fp16()
+            && keys_fp32.len() == (actual_clusters as usize) * 2;
+
+        let nvme_fp32_dir = tempdir()?;
+        let store_fp32 = Arc::new(InstrumentedObjectStore::new(fs_store));
+        let cache_fp32 = Arc::new(TieredCacheObjectStore::new(
+            Arc::clone(&store_fp32),
+            TieredCacheConfig {
+                ram_capacity_bytes: 2 * 1024 * 1024 * 1024,
+                nvme_capacity_bytes: 4 * 1024 * 1024 * 1024,
+                nvme_dir: Some(nvme_fp32_dir.path().to_path_buf()),
+                chunk_size: 256 * 1024,
+            },
+        )?);
+        let cache_fp32_dyn: Arc<dyn CacheLayer> = cache_fp32;
+        let engine_fp32 =
+            FloeQueryEngine::with_cache(Arc::clone(&store_fp32), Arc::clone(&cache_fp32_dyn))
+                .with_bq_oversample(config.bq_oversample)
+                .with_full_bq_prefetch_threshold_bytes(0)
+                .with_eventual_manifest_ttl(Duration::from_secs(3600));
+
+        let mut fp32_recall_sum = 0.0f64;
+        for (q_idx, qv) in dataset.queries[..warm_q].iter().enumerate() {
+            let resp = engine_fp32
+                .query(QueryRequest {
+                    namespace: fp32_ns.to_string(),
+                    vector: Some(qv.clone()),
+                    text_query: None,
+                    filter: None,
+                    top_k: config.top_k,
+                    n_probe: Some(n_probe),
+                    consistency: ConsistencyLevel::Eventual,
+                    include_attributes: false,
+                    include_vectors: false,
+                })
+                .await?;
+            let ids: Vec<DocId> = resp.hits.into_iter().map(|h| h.id).collect();
+            fp32_recall_sum +=
+                compute_recall_at_k(&dataset.ground_truth[q_idx], &ids, config.top_k);
+        }
+        let fp32_recall = fp32_recall_sum / warm_q.max(1) as f64;
+        let fp16_recall = points
+            .first()
+            .map(|p| p.recall_at_10)
+            .unwrap_or(fp32_recall);
+        (readable, (fp16_recall - fp32_recall).abs())
+    };
+
     let report = ChunkAblationReport {
         config: config.clone(),
         points,
+        centroid_fp16_vs_fp32_recall_delta,
+        v2_fp32_readable,
     };
 
     let json_str = serde_json::to_string_pretty(&report)
@@ -1250,7 +1384,7 @@ impl Default for FilterAblationConfig {
             base_n_probe: 16,
             bq_oversample: 12,
             synthetic_rtt_ms: 40,
-            chunk_size: 128 * 1024,
+            chunk_size: 256 * 1024,
             include_clustered: true,
             allow_sift_download: true,
         }
@@ -1827,7 +1961,7 @@ impl Default for SiftMultiRepeatConfig {
             cold_queries: 100,
             repeats: 3,
             synthetic_rtt_ms: 40,
-            chunk_size: 128 * 1024,
+            chunk_size: 256 * 1024,
             n_probe_sweep: vec![4, 8, 16, 32, 64],
             bq_oversample_sweep: vec![4, 8, 12, 16],
             default_bq_oversample: 12,
@@ -2353,6 +2487,7 @@ mod tests {
         .await
         .expect("chunk ablation smoke");
         assert_eq!(c_rep.points.len(), 2);
+        assert!(c_rep.v2_fp32_readable);
         assert!(out.path().join("ablations_chunk_size.json").is_file());
         assert!(out.path().join("ablations_chunk_size.csv").is_file());
 

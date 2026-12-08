@@ -298,8 +298,78 @@ impl<S: ObjectStore> FilterIndexReader<S> {
     }
 }
 
+/// Cardinality- and selectivity-aware `n_probe` estimate produced from Wave-1 cluster pruning
+/// and Wave-2 Roaring Bitmap match cardinalities.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectivityEstimate {
+    pub s_hat: f64,
+    pub target_n_probe: usize,
+    pub k_cap: usize,
+}
+
+/// Estimates local filter selectivity `s_hat` and target `n_probe` from Wave-1 cluster pruning
+/// and Wave-2 Roaring Bitmap match counts.
+///
+/// - `s_wave1 = (candidate_clusters / max(cluster_count, 1)).clamp(1e-6, 1.0)`
+/// - When `probed_docs_so_far > 0`: `s_hat = (matched_docs_so_far / probed_docs_so_far).clamp(1e-4, 1.0)`
+/// - Otherwise: `s_hat = s_wave1`
+/// - `k_cap = min(candidate_clusters, max(cluster_count / 4, 64, base_n_probe * 4))`
+/// - Smooth cardinality-aware expansion:
+///   - `s_hat < 0.25`: `min(ceil(base * s_hat^(-0.58)), k_cap)`
+///   - `0.25 <= s_hat < 0.75`: `min(ceil(base * s_hat^(-0.50)), k_cap)`
+///   - `s_hat >= 0.75` (or `candidate_clusters <= base`): `min(base, candidate_clusters)`
+pub fn estimate_selectivity_n_probe(
+    base_n_probe: usize,
+    cluster_count: u32,
+    candidate_clusters: usize,
+    matched_docs_so_far: usize,
+    probed_docs_so_far: usize,
+    top_k: usize,
+) -> SelectivityEstimate {
+    if cluster_count == 0 || candidate_clusters == 0 || top_k == 0 {
+        return SelectivityEstimate {
+            s_hat: 0.0,
+            target_n_probe: 0,
+            k_cap: 0,
+        };
+    }
+
+    const ALPHA_LOW: f64 = 0.58;
+    const ALPHA_MID: f64 = 0.50;
+
+    let base_eff = base_n_probe.max(1);
+    let base = base_eff.min(candidate_clusters);
+    let s_wave1 = (candidate_clusters as f64 / cluster_count.max(1) as f64).clamp(1e-6, 1.0);
+    let s_hat = if probed_docs_so_far > 0 {
+        (matched_docs_so_far as f64 / probed_docs_so_far as f64).clamp(1e-4, 1.0)
+    } else {
+        s_wave1
+    };
+
+    let k_cap = candidate_clusters.min(
+        (cluster_count as usize / 4)
+            .max(64)
+            .max(base_eff.saturating_mul(4)),
+    );
+
+    let target_n_probe = if candidate_clusters <= base || s_hat >= 0.75 {
+        base
+    } else {
+        let exponent = if s_hat < 0.25 { -ALPHA_LOW } else { -ALPHA_MID };
+        let scaled = ((base as f64) * s_hat.powf(exponent)).ceil();
+        let capped = scaled.min(k_cap as f64) as usize;
+        capped.clamp(base, k_cap.max(base))
+    };
+
+    SelectivityEstimate {
+        s_hat,
+        target_n_probe,
+        k_cap,
+    }
+}
+
 /// Dynamically computes the target `n_probe` under filter selectivity so filtered vector
-/// search maintains high recall (`>= 0.90` at 1% selectivity) without scanning the entire index.
+/// search maintains high recall (`>= 0.92`) without scanning the entire index.
 pub fn dynamic_n_probe(
     base_n_probe: usize,
     cluster_count: u32,
@@ -308,29 +378,21 @@ pub fn dynamic_n_probe(
     probed_clusters: usize,
     top_k: usize,
 ) -> usize {
-    if cluster_count == 0 || candidate_clusters == 0 || top_k == 0 {
-        return 0;
-    }
-    let cc = cluster_count as usize;
-    let base = base_n_probe.max(1).min(candidate_clusters);
-
-    // Initial wave sizing based on cluster pruning ratio from Wave 1.
-    let wave1_ratio = (cc as f64 / candidate_clusters as f64).clamp(1.0, 8.0);
-    let mut target = ((base as f64) * wave1_ratio).ceil() as usize;
-
-    // Adaptive expansion when Wave-2 matching docs in probed clusters are sparse.
-    if probed_clusters > 0 {
-        let desired_candidates = top_k.saturating_mul(4).max(top_k);
-        if matched_docs_so_far < desired_candidates {
-            let scale = desired_candidates
-                .checked_div(matched_docs_so_far)
-                .map(|v| v.clamp(2, 8))
-                .unwrap_or(4);
-            target = target.max(probed_clusters.saturating_mul(scale));
-        }
-    }
-
-    target.min(candidate_clusters).max(base)
+    let est_probed_docs = if probed_clusters > 0 {
+        let per_cluster_est = top_k.saturating_mul(4).max(32);
+        probed_clusters.saturating_mul(per_cluster_est)
+    } else {
+        0
+    };
+    estimate_selectivity_n_probe(
+        base_n_probe,
+        cluster_count,
+        candidate_clusters,
+        matched_docs_so_far,
+        est_probed_docs,
+        top_k,
+    )
+    .target_n_probe
 }
 
 #[inline]
@@ -936,12 +998,13 @@ fn get_or_decode_field<'a>(
     fidx: usize,
     cache: &'a mut HashMap<usize, DecodedClusterField>,
 ) -> Result<&'a DecodedClusterField> {
-    if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(fidx) {
-        let decoded = view.decode_field(fidx)?;
-        e.insert(decoded);
+    match cache.entry(fidx) {
+        std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let decoded = view.decode_field(fidx)?;
+            Ok(e.insert(decoded))
+        }
     }
-    // Just inserted if missing.
-    Ok(&cache[&fidx])
 }
 
 fn eval_wave2_eq(
@@ -1180,5 +1243,98 @@ fn eval_wave2_cmp(
             Ok(Wave2Mask::Exact(bm))
         }
         _ => Ok(Wave2Mask::Exact(RoaringBitmap::new())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_selectivity_n_probe_uniform_sweep() {
+        // 200k docs, K = 1024 (~195 docs/cluster), base_n_probe = 16, top_k = 10
+        let probed_docs_16 = 16 * 195; // 3120
+
+        // Uniform 50%: ~1560 matched -> s_hat ≈ 0.50 -> target_n_probe = 23
+        let est_50 = estimate_selectivity_n_probe(16, 1024, 1024, 1560, probed_docs_16, 10);
+        assert_eq!(est_50.k_cap, 256);
+        assert!((est_50.s_hat - 0.50).abs() < 1e-6);
+        assert_eq!(est_50.target_n_probe, 23);
+
+        // Uniform 10%: ~312 matched -> s_hat ≈ 0.10 -> target_n_probe = 61
+        let est_10 = estimate_selectivity_n_probe(16, 1024, 1024, 312, probed_docs_16, 10);
+        assert_eq!(est_10.k_cap, 256);
+        assert!((est_10.s_hat - 0.10).abs() < 1e-6);
+        assert_eq!(est_10.target_n_probe, 61);
+
+        // Uniform 1%: ~31 matched, ~840 candidate clusters -> s_hat ≈ 0.01 -> target_n_probe = 233
+        let est_1 = estimate_selectivity_n_probe(16, 1024, 840, 31, probed_docs_16, 10);
+        assert_eq!(est_1.k_cap, 256);
+        assert!((est_1.s_hat - (31.0 / 3120.0)).abs() < 1e-6);
+        assert!((230..=240).contains(&est_1.target_n_probe));
+
+        // Exact 1% (s_hat = 0.01): ceil(16 * 0.01^-0.58) = 232
+        let est_exact_1 = estimate_selectivity_n_probe(16, 1024, 840, 10, 1000, 10);
+        assert_eq!(est_exact_1.target_n_probe, 232);
+
+        // Uniform 0.1%: ~3 matched, ~177 candidate clusters -> capped at k_cap = 177
+        let est_01 = estimate_selectivity_n_probe(16, 1024, 177, 3, probed_docs_16, 10);
+        assert_eq!(est_01.k_cap, 177);
+        assert_eq!(est_01.target_n_probe, 177);
+
+        // Uniform 0.1% with unpruned/large candidate pool -> capped at k_cap = 256
+        let est_01_cap = estimate_selectivity_n_probe(16, 1024, 500, 3, probed_docs_16, 10);
+        assert_eq!(est_01_cap.k_cap, 256);
+        assert_eq!(est_01_cap.target_n_probe, 256);
+    }
+
+    #[test]
+    fn estimate_selectivity_n_probe_clustered_and_edge_cases() {
+        // Clustered 0.1%: Wave 1 prunes to 1 cluster -> target = 1, k_cap = 1
+        let c_01 = estimate_selectivity_n_probe(16, 1024, 1, 200, 200, 10);
+        assert_eq!(c_01.s_hat, 1.0);
+        assert_eq!(c_01.target_n_probe, 1);
+        assert_eq!(c_01.k_cap, 1);
+
+        // Clustered 1%: Wave 1 prunes to 10 clusters -> target = 10, k_cap = 10
+        let c_1 = estimate_selectivity_n_probe(16, 1024, 10, 1950, 1950, 10);
+        assert_eq!(c_1.s_hat, 1.0);
+        assert_eq!(c_1.target_n_probe, 10);
+        assert_eq!(c_1.k_cap, 10);
+
+        // Clustered 10%: Wave 1 prunes to 102 clusters, all docs match -> s_hat = 1.0 -> base = 16
+        let c_10 = estimate_selectivity_n_probe(16, 1024, 102, 3120, 3120, 10);
+        assert_eq!(c_10.s_hat, 1.0);
+        assert_eq!(c_10.target_n_probe, 16);
+        assert_eq!(c_10.k_cap, 102);
+
+        // Clustered 50%: Wave 1 prunes to 512 clusters, all docs match -> s_hat = 1.0 -> base = 16
+        let c_50 = estimate_selectivity_n_probe(16, 1024, 512, 3120, 3120, 10);
+        assert_eq!(c_50.s_hat, 1.0);
+        assert_eq!(c_50.target_n_probe, 16);
+        assert_eq!(c_50.k_cap, 256);
+
+        // Zero matched docs in Batch 1 clamps s_hat to 1e-4 and expands to k_cap
+        let zero_match = estimate_selectivity_n_probe(16, 1024, 1024, 0, 3120, 10);
+        assert!((zero_match.s_hat - 1e-4).abs() < 1e-10);
+        assert_eq!(zero_match.target_n_probe, 256);
+
+        // Degenerate zero inputs
+        assert_eq!(
+            estimate_selectivity_n_probe(16, 0, 10, 0, 0, 10).target_n_probe,
+            0
+        );
+        assert_eq!(
+            estimate_selectivity_n_probe(16, 1024, 0, 0, 0, 10).target_n_probe,
+            0
+        );
+        assert_eq!(
+            estimate_selectivity_n_probe(16, 1024, 100, 0, 0, 0).target_n_probe,
+            0
+        );
+        // base_n_probe == 0 safely clamps base to 1
+        let zero_base = estimate_selectivity_n_probe(0, 1024, 1024, 1000, 1000, 10);
+        assert_eq!(zero_base.target_n_probe, 1);
+        assert_eq!(zero_base.k_cap, 256);
     }
 }

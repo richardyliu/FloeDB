@@ -11,6 +11,7 @@ floe-cache.workspace = true
 floe-core.workspace = true
 floe-storage.workspace = true
 futures.workspace = true
+matrixmultiply.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
 rayon.workspace = true

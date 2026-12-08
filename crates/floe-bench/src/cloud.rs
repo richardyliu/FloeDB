@@ -120,7 +120,7 @@ impl Default for CloudBenchConfig {
             n_probe_sweep: vec![16, 32, 64],
             bq_oversample: 12,
             upload_concurrency: 32,
-            chunk_size: 128 * 1024,
+            chunk_size: 256 * 1024,
             top_k: 10,
             seed: 2026120701,
             cleanup: true,

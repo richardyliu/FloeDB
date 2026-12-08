@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use dashmap::DashMap;
 use floe_core::{is_immutable_key, CacheStatsSnapshot, FloeError, Result};
 use floe_storage::{GetResult, ObjectStore, PutResult};
@@ -13,6 +13,77 @@ use tokio::sync::watch;
 use crate::lru::ByteBoundedLru;
 use crate::nvme::{CacheKey, NvmeChunkStore};
 use crate::traits::{CacheLayer, CacheTier, CachedRangeResponse};
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct CacheLine64([u8; 64]);
+
+const _: () = assert!(std::mem::size_of::<CacheLine64>() == 64);
+const _: () = assert!(std::mem::align_of::<CacheLine64>() == 64);
+
+struct Aligned64Buffer {
+    lines: Vec<CacheLine64>,
+    len: usize,
+}
+
+impl AsRef<[u8]> for Aligned64Buffer {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        let cap = self.lines.len().saturating_mul(64);
+        let len = self.len.min(cap);
+        if len == 0 {
+            return &[];
+        }
+        // SAFETY: `CacheLine64` is `#[repr(C, align(64))]` wrapping `[u8; 64]` with size 64
+        // and no padding, and `len <= self.lines.len() * 64` initialized bytes.
+        unsafe { std::slice::from_raw_parts(self.lines.as_ptr().cast::<u8>(), len) }
+    }
+}
+
+fn copy_to_aligned_64(src: &[u8]) -> Bytes {
+    if src.is_empty() {
+        return Bytes::new();
+    }
+    let num_lines = src.len().div_ceil(64);
+    let mut lines = vec![CacheLine64([0u8; 64]); num_lines];
+    for (dst, chunk) in lines.iter_mut().zip(src.chunks(64)) {
+        dst.0[..chunk.len()].copy_from_slice(chunk);
+    }
+    Bytes::from_owner(Aligned64Buffer {
+        lines,
+        len: src.len(),
+    })
+}
+
+#[inline]
+fn ensure_aligned_64(bytes: Bytes) -> Bytes {
+    if bytes.is_empty() || (bytes.as_ptr() as usize).is_multiple_of(64) {
+        bytes
+    } else {
+        copy_to_aligned_64(&bytes)
+    }
+}
+
+fn assemble_aligned_64(parts: &[CachedRangeResponse], total_len: usize) -> Bytes {
+    if total_len == 0 {
+        return Bytes::new();
+    }
+    let num_lines = total_len.div_ceil(64);
+    let mut lines = vec![CacheLine64([0u8; 64]); num_lines];
+    let mut offset = 0usize;
+    for part in parts {
+        let mut slice = part.bytes.as_ref();
+        while !slice.is_empty() {
+            let line_idx = offset / 64;
+            let line_off = offset % 64;
+            let take = (64 - line_off).min(slice.len());
+            lines[line_idx].0[line_off..line_off + take].copy_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            offset += take;
+        }
+    }
+    Bytes::from_owner(Aligned64Buffer { lines, len: offset })
+}
 
 #[derive(Debug, Clone)]
 pub struct TieredCacheConfig {
@@ -171,6 +242,7 @@ impl<S: ObjectStore> TieredCacheObjectStore<S> {
     async fn fetch_chunk_with_singleflight(
         &self,
         cache_key: CacheKey,
+        populate_ram: bool,
     ) -> Result<CachedRangeResponse> {
         // Tier 1: RAM cache check
         if let Some(bytes) = self.ram.lock().get(&cache_key) {
@@ -197,9 +269,15 @@ impl<S: ObjectStore> TieredCacheObjectStore<S> {
                 self.counters
                     .bytes_from_nvme
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                self.ram.lock().insert(cache_key, bytes.clone());
+                let aligned = if populate_ram {
+                    let a = ensure_aligned_64(bytes);
+                    self.ram.lock().insert(cache_key, a.clone());
+                    a
+                } else {
+                    bytes
+                };
                 return Ok(CachedRangeResponse {
-                    bytes,
+                    bytes: aligned,
                     served_from: CacheTier::NvmeDisk,
                 });
             }
@@ -282,14 +360,20 @@ impl<S: ObjectStore> TieredCacheObjectStore<S> {
                             })
                             .await;
                         }
-                        self.ram.lock().insert(cache_key.clone(), bytes.clone());
+                        let aligned = if populate_ram {
+                            let a = ensure_aligned_64(bytes);
+                            self.ram.lock().insert(cache_key.clone(), a.clone());
+                            a
+                        } else {
+                            bytes
+                        };
 
                         self.inflight.remove(&cache_key);
-                        let _ = slot.tx.send(Some(Ok(bytes.clone())));
+                        let _ = slot.tx.send(Some(Ok(aligned.clone())));
                         guard.completed = true;
 
                         Ok(CachedRangeResponse {
-                            bytes,
+                            bytes: aligned,
                             served_from: CacheTier::ObjectStorage,
                         })
                     }
@@ -345,7 +429,7 @@ impl<S: ObjectStore> CacheLayer for TieredCacheObjectStore<S> {
             });
         }
 
-        // Fast-path: if the full object is already cached in RAM, slice zero-copy.
+        // Fast-path 1: if the full object is already cached in RAM, slice zero-copy.
         if let Some(full) = self.ram.lock().get(&CacheKey::Full(key.to_string())) {
             let full_len = full.len() as u64;
             if range.end > full_len {
@@ -368,39 +452,63 @@ impl<S: ObjectStore> CacheLayer for TieredCacheObjectStore<S> {
         if sub_ranges.len() == 1 {
             let (s, e) = sub_ranges[0];
             return self
-                .fetch_chunk_with_singleflight(CacheKey::Range {
-                    key: key.to_string(),
-                    start: s,
-                    end: e,
-                })
+                .fetch_chunk_with_singleflight(
+                    CacheKey::Range {
+                        key: key.to_string(),
+                        start: s,
+                        end: e,
+                    },
+                    true,
+                )
                 .await;
+        }
+
+        // Fast-path 2: check full logical Range in RAM first so hot multi-chunk RAM hits
+        // perform a single O(1) lookup + Bytes::clone() with zero chunk splitting/reassembly.
+        let logical_key = CacheKey::Range {
+            key: key.to_string(),
+            start: range.start,
+            end: range.end,
+        };
+        if let Some(bytes) = self.ram.lock().get(&logical_key) {
+            self.counters.ram_hits.fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .bytes_from_ram
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            return Ok(CachedRangeResponse {
+                bytes,
+                served_from: CacheTier::Ram,
+            });
         }
 
         let total_len = (range.end - range.start) as usize;
         let parts = futures::future::try_join_all(sub_ranges.into_iter().map(|(s, e)| {
-            self.fetch_chunk_with_singleflight(CacheKey::Range {
-                key: key.to_string(),
-                start: s,
-                end: e,
-            })
+            self.fetch_chunk_with_singleflight(
+                CacheKey::Range {
+                    key: key.to_string(),
+                    start: s,
+                    end: e,
+                },
+                false,
+            )
         }))
         .await?;
 
-        let mut combined = BytesMut::with_capacity(total_len);
         let mut worst_tier = CacheTier::Ram;
-        for part in parts {
-            combined.extend_from_slice(&part.bytes);
+        for part in &parts {
             worst_tier = combine_tier(worst_tier, part.served_from);
         }
+        let aligned = assemble_aligned_64(&parts, total_len);
+        self.ram.lock().insert(logical_key, aligned.clone());
 
         Ok(CachedRangeResponse {
-            bytes: combined.freeze(),
+            bytes: aligned,
             served_from: worst_tier,
         })
     }
 
     async fn get_immutable_full(&self, key: &str) -> Result<CachedRangeResponse> {
-        self.fetch_chunk_with_singleflight(CacheKey::Full(key.to_string()))
+        self.fetch_chunk_with_singleflight(CacheKey::Full(key.to_string()), true)
             .await
     }
 
@@ -508,5 +616,72 @@ fn clone_error(err: &FloeError) -> FloeError {
         FloeError::NamespaceAlreadyExists(s) => FloeError::NamespaceAlreadyExists(s.clone()),
         FloeError::Storage(s) => FloeError::Storage(s.clone()),
         FloeError::Io(e) => FloeError::Io(std::io::Error::new(e.kind(), e.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use floe_storage::{InMemoryObjectStore, InstrumentedObjectStore, ObjectStore};
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn multi_chunk_ram_hit_is_single_lookup_and_64_byte_aligned() {
+        let dir = tempdir().expect("tempdir");
+        let backing = Arc::new(InstrumentedObjectStore::new(InMemoryObjectStore::new()));
+        let key = "namespaces/align/indexes/01ABC/postings.bin";
+        let payload = Bytes::from((0..5000u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
+        backing
+            .put_if_not_exists(key, payload.clone())
+            .await
+            .expect("put");
+        backing.reset_metrics();
+
+        let cache = TieredCacheObjectStore::new(
+            Arc::clone(&backing),
+            TieredCacheConfig {
+                ram_capacity_bytes: 1024 * 1024,
+                nvme_capacity_bytes: 4 * 1024 * 1024,
+                nvme_dir: Some(dir.path().to_path_buf()),
+                chunk_size: 1024,
+            },
+        )
+        .expect("cache");
+
+        // Unaligned start/end spanning 3 chunks (501..2703).
+        let cold = cache
+            .get_immutable_range(key, 501..2703)
+            .await
+            .expect("cold multi-chunk");
+        assert_eq!(cold.served_from, CacheTier::ObjectStorage);
+        assert_eq!(cold.bytes, payload.slice(501..2703));
+        assert_eq!((cold.bytes.as_ptr() as usize) % 64, 0);
+        assert_eq!(backing.snapshot().get_range_count, 3);
+
+        // Hot RAM hit must be a single lookup (ram_hits increases by exactly 1) & 64B-aligned.
+        let ram_hits_before = cache.cache_stats().ram_hits;
+        let hot = cache
+            .get_immutable_range(key, 501..2703)
+            .await
+            .expect("hot multi-chunk");
+        assert_eq!(hot.served_from, CacheTier::Ram);
+        assert_eq!(hot.bytes, payload.slice(501..2703));
+        assert_eq!((hot.bytes.as_ptr() as usize) % 64, 0);
+        assert_eq!(hot.bytes.as_ptr(), cold.bytes.as_ptr());
+        assert_eq!(cache.cache_stats().ram_hits, ram_hits_before + 1);
+        assert_eq!(backing.snapshot().get_range_count, 3);
+
+        // Evict RAM -> NVMe serves all 3 chunks with 0 ObjectStore calls, re-populating aligned RAM.
+        cache.evict_ram().await;
+        assert_eq!(cache.cache_stats().ram_bytes_used, 0);
+        let warm = cache
+            .get_immutable_range(key, 501..2703)
+            .await
+            .expect("warm multi-chunk");
+        assert_eq!(warm.served_from, CacheTier::NvmeDisk);
+        assert_eq!(warm.bytes, payload.slice(501..2703));
+        assert_eq!((warm.bytes.as_ptr() as usize) % 64, 0);
+        assert_eq!(backing.snapshot().get_range_count, 3);
     }
 }

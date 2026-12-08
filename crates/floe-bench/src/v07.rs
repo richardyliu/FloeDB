@@ -22,6 +22,7 @@ use floe_core::{
     index_file_key, index_prefix, ConsistencyLevel, DistanceMetric, DocId, Document, FloeError,
     IndexMeta, IndexPointer, Manifest, NamespaceSchema, QueryRequest, Result,
 };
+use floe_index_vec::spfresh::DocLocatorMap;
 use floe_index_vec::{
     build_ivf_index_with_bq, build_sharded_ivf_index, CentroidsFile, IndexDocument, IvfBuildConfig,
     SpfreshConfig, StorageLayout, DEFAULT_ROTATION_SEED,
@@ -114,7 +115,7 @@ impl Default for V07BenchConfig {
             clusters: 2048,
             max_iters: 10,
             synthetic_rtt_ms: 40,
-            chunk_size: 128 * 1024,
+            chunk_size: 256 * 1024,
             skip_hard_fallback: false,
             run_hard_768d: true,
             hard_doc_count: 100_000,
@@ -256,7 +257,7 @@ pub struct V07BenchReport {
 /// Builds a directly-published `v2` (`ClusterSharded`) or `Monolithic` IVF+BQ index on `store`
 /// without WAL fsync overhead so 1M-vector benchmark indexing completes in seconds.
 #[allow(clippy::too_many_arguments)]
-async fn build_and_publish_direct_index<S: ObjectStore>(
+pub(crate) async fn build_and_publish_direct_index<S: ObjectStore>(
     store: &Arc<S>,
     ns: &str,
     index_id: &str,
@@ -305,6 +306,14 @@ async fn build_and_publish_direct_index<S: ObjectStore>(
             })
             .await
             .map_err(|e| FloeError::Storage(format!("sharded build join error: {e}")))??;
+
+            let locator_bytes = Bytes::from(DocLocatorMap::from_blocks(&built.blocks).encode()?);
+            store
+                .put_if_not_exists(
+                    &index_file_key(&prefix, "doc_locator_map.bin"),
+                    locator_bytes,
+                )
+                .await?;
 
             store
                 .put_if_not_exists(

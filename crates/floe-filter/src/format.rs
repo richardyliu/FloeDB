@@ -123,6 +123,26 @@ impl LoadedAttrSummary {
         &self.cluster_summaries[cluster_idx * self.fields.len() + field_idx]
     }
 
+    /// Looks up the directory entry for `cluster_id` (O(1) fast path when dense, linear fallback).
+    pub fn cluster_entry(&self, cluster_id: u32) -> Option<&AttrClusterDirEntry> {
+        if let Some(entry) = self.directory.get(cluster_id as usize) {
+            if entry.cluster_id == cluster_id {
+                return Some(entry);
+            }
+        }
+        self.directory.iter().find(|e| e.cluster_id == cluster_id)
+    }
+
+    /// Returns the document count recorded in `attrs.bin` for `cluster_id`, if present.
+    pub fn cluster_doc_count(&self, cluster_id: u32) -> Option<u32> {
+        self.cluster_entry(cluster_id).map(|e| e.doc_count)
+    }
+
+    /// Returns the sum of `doc_count` across all clusters in `directory`.
+    pub fn total_doc_count(&self) -> u64 {
+        self.directory.iter().map(|e| e.doc_count as u64).sum()
+    }
+
     /// Reads `summary_total_len` from an initial prefix buffer (>= 28 bytes).
     pub fn peek_summary_total_len(key: &str, prefix: &[u8]) -> Result<u64> {
         CommonHeader::decode(key, prefix, MAGIC_ATTRS, ATTRS_HEADER_LEN)?;
@@ -643,4 +663,45 @@ fn read_roaring_bounded(
         }
     }
     Ok(bm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loaded_attr_summary_cluster_doc_count_dense_and_sparse() {
+        let summary = LoadedAttrSummary {
+            cluster_count: 3,
+            summary_total_len: 64,
+            fields: Vec::new(),
+            directory: vec![
+                AttrClusterDirEntry {
+                    cluster_id: 10,
+                    doc_count: 42,
+                    cluster_block_offset: 64,
+                    cluster_block_len: 12,
+                },
+                AttrClusterDirEntry {
+                    cluster_id: 1,
+                    doc_count: 17,
+                    cluster_block_offset: 76,
+                    cluster_block_len: 12,
+                },
+                AttrClusterDirEntry {
+                    cluster_id: 2,
+                    doc_count: 99,
+                    cluster_block_offset: 88,
+                    cluster_block_len: 12,
+                },
+            ],
+            cluster_summaries: Vec::new(),
+        };
+
+        assert_eq!(summary.cluster_doc_count(10), Some(42));
+        assert_eq!(summary.cluster_doc_count(1), Some(17));
+        assert_eq!(summary.cluster_doc_count(2), Some(99));
+        assert_eq!(summary.cluster_doc_count(0), None);
+        assert_eq!(summary.total_doc_count(), 158);
+    }
 }

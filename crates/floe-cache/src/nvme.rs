@@ -13,6 +13,9 @@ const CHUNK_MAGIC: [u8; 4] = *b"FCK1";
 const CHUNK_HEADER_FIXED_LEN: usize = 4 + 4 + 8 + 8; // magic + key_len + start + end
 const CHUNK_FOOTER_LEN: usize = 4;
 
+/// Default NVMe chunk size (256 KiB) for bounded cold range-read amplification.
+pub const DEFAULT_NVME_CHUNK_SIZE: u64 = 256 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum CacheKey {
     Full(String),
@@ -321,4 +324,64 @@ fn decode_and_verify_chunk(raw: &[u8], expected: &CacheKey) -> std::result::Resu
     }
 
     Ok(Bytes::copy_from_slice(&body[key_end..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn default_nvme_chunk_size_is_256_kib() {
+        assert_eq!(DEFAULT_NVME_CHUNK_SIZE, 256 * 1024);
+    }
+
+    #[test]
+    fn nvme_chunk_roundtrip_zero_read_amplification_and_crc_verification() {
+        let dir = tempdir().expect("tempdir");
+        let store = NvmeChunkStore::new(dir.path().to_path_buf(), 4 * 1024 * 1024).expect("nvme");
+
+        // Arbitrary unaligned range smaller than 256 KiB: stored and returned verbatim (1.0x amp).
+        let key = CacheKey::Range {
+            key: "namespaces/test/clusters/01ABC.pst".to_string(),
+            start: 16,
+            end: 16 + 131_072,
+        };
+        let payload: Vec<u8> = (0..131_072u32).map(|i| (i % 251) as u8).collect();
+        store.put(&key, &payload).expect("put chunk");
+
+        let got = store.get(&key).expect("cache hit");
+        assert_eq!(got.len(), payload.len());
+        assert_eq!(got.as_ref(), payload.as_slice());
+
+        // Corrupt chunk file on disk -> CRC-32C detects, deletes file, returns None.
+        let chunk_path = dir.path().join(key.filename());
+        assert!(chunk_path.exists());
+        let mut raw = fs::read(&chunk_path).expect("read chunk");
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0x01;
+        fs::write(&chunk_path, &raw).expect("write corrupt chunk");
+
+        assert!(store.get(&key).is_none());
+        assert!(!chunk_path.exists());
+        assert_eq!(store.bytes_used(), 0);
+    }
+
+    #[test]
+    fn nvme_chunk_key_or_range_mismatch_rejected() {
+        let key1 = CacheKey::Range {
+            key: "namespaces/test/clusters/01A.pst".to_string(),
+            start: 0,
+            end: 64,
+        };
+        let key2 = CacheKey::Range {
+            key: "namespaces/test/clusters/01A.pst".to_string(),
+            start: 0,
+            end: 128,
+        };
+        let encoded = encode_chunk(&key1, &[7u8; 64]).expect("encode");
+        let err = decode_and_verify_chunk(&encoded, &key2).unwrap_err();
+        assert!(err.contains("mismatch"), "unexpected error: {err}");
+    }
 }

@@ -367,7 +367,7 @@ impl Default for Step5BenchConfig {
             queries: 20,
             top_k: 10,
             synthetic_rtt_ms: 40,
-            chunk_size: 128 * 1024,
+            chunk_size: 256 * 1024,
         }
     }
 }

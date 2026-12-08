@@ -6,6 +6,7 @@ pub mod tiered;
 pub mod traits;
 
 pub use floe_core::CacheStatsSnapshot;
+pub use nvme::DEFAULT_NVME_CHUNK_SIZE;
 pub use tiered::{TieredCacheConfig, TieredCacheObjectStore};
 pub use traits::{CacheLayer, CacheTier, CachedRangeResponse};
 

@@ -6,13 +6,14 @@ use floe_core::{
     cluster_bq_key, cluster_postings_key, AttrValue, DistanceMetric, DocId, FloeError, Result,
     WalSeq,
 };
+use rayon::prelude::*;
 use ulid::Ulid;
 
 use crate::bq::{padded_bits_for_dim, BqCodesFile, RabitqRotator, DEFAULT_ROTATION_SEED};
 use crate::format::{
     CentroidsFile, ClusterBlock, ClusterDirectoryEntry, PostingsFile, QuantType, StorageLayout,
 };
-use crate::kmeans::{fit_kmeans, IvfBuildConfig};
+use crate::kmeans::{fit_kmeans, IvfBuildConfig, KMeansResult};
 
 /// Live document snapshot supplied to [`build_ivf_index`].
 #[derive(Debug, Clone, PartialEq)]
@@ -110,24 +111,7 @@ pub fn build_ivf_index_with_bq_options(
     rotation_seed: u64,
     bq_rotation_enabled: bool,
 ) -> Result<BuiltIvfIndex> {
-    if vector_dim == 0 {
-        return Err(FloeError::InvalidQuery(
-            "vector_dim must be greater than 0".to_string(),
-        ));
-    }
-
-    for doc in docs {
-        if doc.vector.len() != vector_dim {
-            return Err(FloeError::InvalidQuery(format!(
-                "document '{}' vector_dim {} != expected {vector_dim}",
-                doc.doc_id,
-                doc.vector.len()
-            )));
-        }
-    }
-
-    let dim_u32 = u32::try_from(vector_dim)
-        .map_err(|_| FloeError::InvalidQuery("vector_dim exceeds u32".to_string()))?;
+    let dim_u32 = validate_build_inputs(docs, vector_dim)?;
 
     if docs.is_empty() {
         let quant_type = if enable_bq {
@@ -173,60 +157,21 @@ pub fn build_ivf_index_with_bq_options(
         });
     }
 
-    let mut order: Vec<usize> = (0..docs.len()).collect();
-    order.sort_by(|&a, &b| docs[a].doc_id.cmp(&docs[b].doc_id));
-
-    let mut flat_vectors = Vec::with_capacity(docs.len() * vector_dim);
-    for &idx in &order {
-        flat_vectors.extend_from_slice(&docs[idx].vector);
-    }
-
-    let kmeans = fit_kmeans(&flat_vectors, vector_dim, metric, config)?;
-    let cluster_count = kmeans.cluster_count as usize;
-
-    let mut blocks: Vec<ClusterBlock> = (0..cluster_count)
-        .map(|cid| {
-            let cap = kmeans.cluster_sizes[cid] as usize;
-            ClusterBlock {
-                cluster_id: cid as u32,
-                vector_dim: dim_u32,
-                flags: 0,
-                internal_ids: Vec::with_capacity(cap),
-                wal_seqs: Vec::with_capacity(cap),
-                vectors: Vec::with_capacity(cap * vector_dim),
-                doc_ids: Vec::with_capacity(cap),
-                attributes: Vec::with_capacity(cap),
-            }
-        })
-        .collect();
-
-    for (internal_id, &orig_idx) in order.iter().enumerate() {
-        let cid = kmeans.assignments[internal_id] as usize;
-        let doc = &docs[orig_idx];
-        let block = &mut blocks[cid];
-        block.internal_ids.push(internal_id as u32);
-        block.wal_seqs.push(doc.wal_seq);
-        block.vectors.extend_from_slice(&doc.vector);
-        block.doc_ids.push(doc.doc_id.clone());
-        block.attributes.push(doc.attributes.clone());
-    }
-
+    let (kmeans, blocks) = build_ordered_cluster_blocks(docs, vector_dim, dim_u32, metric, config)?;
     let encoded_postings = PostingsFile::encode_blocks(&blocks)?;
 
     let (bq_bytes, bq_ranges, bq_padded_bits) = if enable_bq {
         let rotator =
             RabitqRotator::new_with_rotation(vector_dim, rotation_seed, bq_rotation_enabled)?;
         let padded_bits = rotator.padded_bits();
-        let mut bq_blocks = Vec::with_capacity(cluster_count);
-        for (cid, block) in blocks.iter().enumerate() {
-            let centroid = &kmeans.centroids[cid * vector_dim..(cid + 1) * vector_dim];
-            bq_blocks.push(rotator.quantize_cluster(
-                metric,
-                centroid,
-                &block.internal_ids,
-                &block.vectors,
-            ));
-        }
+        let bq_blocks: Vec<_> = blocks
+            .par_iter()
+            .enumerate()
+            .map(|(cid, block)| {
+                let centroid = &kmeans.centroids[cid * vector_dim..(cid + 1) * vector_dim];
+                rotator.quantize_cluster(metric, centroid, &block.internal_ids, &block.vectors)
+            })
+            .collect();
         let encoded_bq =
             BqCodesFile::encode_blocks(dim_u32, padded_bits, rotation_seed, &bq_blocks)?;
         (
@@ -329,24 +274,7 @@ pub fn build_sharded_ivf_index_with_options(
     rotation_seed: u64,
     bq_rotation_enabled: bool,
 ) -> Result<BuiltShardedIvfIndex> {
-    if vector_dim == 0 {
-        return Err(FloeError::InvalidQuery(
-            "vector_dim must be greater than 0".to_string(),
-        ));
-    }
-
-    for doc in docs {
-        if doc.vector.len() != vector_dim {
-            return Err(FloeError::InvalidQuery(format!(
-                "document '{}' vector_dim {} != expected {vector_dim}",
-                doc.doc_id,
-                doc.vector.len()
-            )));
-        }
-    }
-
-    let dim_u32 = u32::try_from(vector_dim)
-        .map_err(|_| FloeError::InvalidQuery("vector_dim exceeds u32".to_string()))?;
+    let dim_u32 = validate_build_inputs(docs, vector_dim)?;
 
     if docs.is_empty() {
         let quant_type = if enable_bq {
@@ -385,43 +313,8 @@ pub fn build_sharded_ivf_index_with_options(
         });
     }
 
-    let mut order: Vec<usize> = (0..docs.len()).collect();
-    order.sort_by(|&a, &b| docs[a].doc_id.cmp(&docs[b].doc_id));
-
-    let mut flat_vectors = Vec::with_capacity(docs.len() * vector_dim);
-    for &idx in &order {
-        flat_vectors.extend_from_slice(&docs[idx].vector);
-    }
-
-    let kmeans = fit_kmeans(&flat_vectors, vector_dim, metric, config)?;
+    let (kmeans, blocks) = build_ordered_cluster_blocks(docs, vector_dim, dim_u32, metric, config)?;
     let cluster_count = kmeans.cluster_count as usize;
-
-    let mut blocks: Vec<ClusterBlock> = (0..cluster_count)
-        .map(|cid| {
-            let cap = kmeans.cluster_sizes[cid] as usize;
-            ClusterBlock {
-                cluster_id: cid as u32,
-                vector_dim: dim_u32,
-                flags: 0,
-                internal_ids: Vec::with_capacity(cap),
-                wal_seqs: Vec::with_capacity(cap),
-                vectors: Vec::with_capacity(cap * vector_dim),
-                doc_ids: Vec::with_capacity(cap),
-                attributes: Vec::with_capacity(cap),
-            }
-        })
-        .collect();
-
-    for (internal_id, &orig_idx) in order.iter().enumerate() {
-        let cid = kmeans.assignments[internal_id] as usize;
-        let doc = &docs[orig_idx];
-        let block = &mut blocks[cid];
-        block.internal_ids.push(internal_id as u32);
-        block.wal_seqs.push(doc.wal_seq);
-        block.vectors.extend_from_slice(&doc.vector);
-        block.doc_ids.push(doc.doc_id.clone());
-        block.attributes.push(doc.attributes.clone());
-    }
 
     let rotator = if enable_bq {
         Some(RabitqRotator::new_with_rotation(
@@ -434,58 +327,76 @@ pub fn build_sharded_ivf_index_with_options(
     };
     let bq_padded_bits = rotator.as_ref().map_or(0, |r| r.padded_bits());
 
+    let cluster_ulids: Vec<String> = (0..cluster_count)
+        .map(|_| Ulid::generate().to_string())
+        .collect();
+
+    let encoded_clusters = blocks
+        .par_iter()
+        .enumerate()
+        .map(|(cid, block)| {
+            let cluster_ulid = &cluster_ulids[cid];
+            let pst_key = cluster_postings_key(ns, cluster_ulid);
+            let (pst_bytes, pst_range) = PostingsFile::encode_single_cluster_v2(block)?;
+            let pst_upload = ShardedObjectUpload {
+                key: pst_key.clone(),
+                bytes: Bytes::from(pst_bytes),
+            };
+
+            let (bq_upload, bq_key_opt, bq_offset, bq_len) = if let Some(ref rot) = rotator {
+                let centroid = &kmeans.centroids[cid * vector_dim..(cid + 1) * vector_dim];
+                let bq_block =
+                    rot.quantize_cluster(metric, centroid, &block.internal_ids, &block.vectors);
+                let (bq_bytes, bq_range) = BqCodesFile::encode_single_cluster_v2(
+                    dim_u32,
+                    bq_padded_bits,
+                    rotation_seed,
+                    &bq_block,
+                )?;
+                let bk = cluster_bq_key(ns, cluster_ulid);
+                let upload = ShardedObjectUpload {
+                    key: bk.clone(),
+                    bytes: Bytes::from(bq_bytes),
+                };
+                let bq_len_u32 = u32::try_from(bq_range.len).map_err(|_| {
+                    FloeError::InvalidQuery("BQ cluster block length exceeds u32".to_string())
+                })?;
+                (Some(upload), Some(bk), bq_range.offset, bq_len_u32)
+            } else {
+                (None, None, 0, 0)
+            };
+
+            let entry = ClusterDirectoryEntry {
+                cluster_id: block.cluster_id,
+                doc_count: block.doc_count() as u32,
+                postings_offset: pst_range.offset,
+                postings_len: pst_range.len,
+                bq_offset,
+                bq_len,
+                attr_offset_idx: cid as u32,
+                postings_key_off: 0,
+                postings_key_len: 0,
+                bq_key_len: 0,
+                bq_key_off: 0,
+            };
+
+            Ok((pst_upload, bq_upload, pst_key, bq_key_opt, entry))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
     let mut directory = Vec::with_capacity(cluster_count);
     let mut postings_keys = Vec::with_capacity(cluster_count);
     let mut bq_keys = Vec::with_capacity(cluster_count);
     let mut objects_to_upload = Vec::with_capacity(cluster_count * if enable_bq { 2 } else { 1 });
 
-    for (cid, block) in blocks.iter().enumerate() {
-        let cluster_ulid = Ulid::generate().to_string();
-        let pst_key = cluster_postings_key(ns, &cluster_ulid);
-        let (pst_bytes, pst_range) = PostingsFile::encode_single_cluster_v2(block)?;
-        objects_to_upload.push(ShardedObjectUpload {
-            key: pst_key.clone(),
-            bytes: Bytes::from(pst_bytes),
-        });
-
-        let (bq_key_opt, bq_offset, bq_len) = if let Some(ref rot) = rotator {
-            let centroid = &kmeans.centroids[cid * vector_dim..(cid + 1) * vector_dim];
-            let bq_block =
-                rot.quantize_cluster(metric, centroid, &block.internal_ids, &block.vectors);
-            let (bq_bytes, bq_range) = BqCodesFile::encode_single_cluster_v2(
-                dim_u32,
-                bq_padded_bits,
-                rotation_seed,
-                &bq_block,
-            )?;
-            let bk = cluster_bq_key(ns, &cluster_ulid);
-            objects_to_upload.push(ShardedObjectUpload {
-                key: bk.clone(),
-                bytes: Bytes::from(bq_bytes),
-            });
-            let bq_len_u32 = u32::try_from(bq_range.len).map_err(|_| {
-                FloeError::InvalidQuery("BQ cluster block length exceeds u32".to_string())
-            })?;
-            (Some(bk), bq_range.offset, bq_len_u32)
-        } else {
-            (None, 0, 0)
-        };
-
+    for (pst_upload, bq_upload, pst_key, bq_key_opt, entry) in encoded_clusters {
+        objects_to_upload.push(pst_upload);
+        if let Some(upload) = bq_upload {
+            objects_to_upload.push(upload);
+        }
         postings_keys.push(Some(pst_key));
         bq_keys.push(bq_key_opt);
-        directory.push(ClusterDirectoryEntry {
-            cluster_id: block.cluster_id,
-            doc_count: block.doc_count() as u32,
-            postings_offset: pst_range.offset,
-            postings_len: pst_range.len,
-            bq_offset,
-            bq_len,
-            attr_offset_idx: cid as u32,
-            postings_key_off: 0,
-            postings_key_len: 0,
-            bq_key_len: 0,
-            bq_key_off: 0,
-        });
+        directory.push(entry);
     }
 
     let key_table = CentroidsFile::build_key_table(&mut directory, &postings_keys, &bq_keys)?;
@@ -518,4 +429,166 @@ pub fn build_sharded_ivf_index_with_options(
         clusters_reused: 0,
         clusters_rewritten: kmeans.cluster_count as u64,
     })
+}
+
+fn validate_build_inputs(docs: &[IndexDocument], vector_dim: usize) -> Result<u32> {
+    if vector_dim == 0 {
+        return Err(FloeError::InvalidQuery(
+            "vector_dim must be greater than 0".to_string(),
+        ));
+    }
+
+    for doc in docs {
+        if doc.vector.len() != vector_dim {
+            return Err(FloeError::InvalidQuery(format!(
+                "document '{}' vector_dim {} != expected {vector_dim}",
+                doc.doc_id,
+                doc.vector.len()
+            )));
+        }
+    }
+
+    u32::try_from(vector_dim)
+        .map_err(|_| FloeError::InvalidQuery("vector_dim exceeds u32".to_string()))
+}
+
+fn build_ordered_cluster_blocks(
+    docs: &[IndexDocument],
+    vector_dim: usize,
+    dim_u32: u32,
+    metric: DistanceMetric,
+    config: IvfBuildConfig,
+) -> Result<(KMeansResult, Vec<ClusterBlock>)> {
+    let mut order: Vec<usize> = (0..docs.len()).collect();
+    order.par_sort_by(|&a, &b| docs[a].doc_id.cmp(&docs[b].doc_id));
+
+    let mut flat_vectors = vec![0.0f32; docs.len() * vector_dim];
+    flat_vectors
+        .par_chunks_exact_mut(vector_dim)
+        .zip(order.par_iter())
+        .for_each(|(dst, &orig_idx)| {
+            dst.copy_from_slice(&docs[orig_idx].vector);
+        });
+
+    let kmeans = fit_kmeans(&flat_vectors, vector_dim, metric, config)?;
+    drop(flat_vectors);
+
+    let cluster_count = kmeans.cluster_count as usize;
+    let mut offsets = vec![0usize; cluster_count + 1];
+    let mut running = 0usize;
+    for (cid, &sz) in kmeans.cluster_sizes.iter().enumerate() {
+        offsets[cid] = running;
+        running += sz as usize;
+    }
+    offsets[cluster_count] = running;
+
+    let mut cursors = offsets[..cluster_count].to_vec();
+    let mut member_internal_ids = vec![0u32; docs.len()];
+    for (internal_id, &cid_u32) in kmeans.assignments.iter().enumerate() {
+        let cid = cid_u32 as usize;
+        member_internal_ids[cursors[cid]] = internal_id as u32;
+        cursors[cid] += 1;
+    }
+
+    let blocks: Vec<ClusterBlock> = (0..cluster_count)
+        .into_par_iter()
+        .map(|cid| {
+            let start = offsets[cid];
+            let end = offsets[cid + 1];
+            let cap = end - start;
+            let mut internal_ids = Vec::with_capacity(cap);
+            let mut wal_seqs = Vec::with_capacity(cap);
+            let mut vectors = Vec::with_capacity(cap * vector_dim);
+            let mut doc_ids = Vec::with_capacity(cap);
+            let mut attributes = Vec::with_capacity(cap);
+
+            for &internal_id in &member_internal_ids[start..end] {
+                let orig_idx = order[internal_id as usize];
+                let doc = &docs[orig_idx];
+                internal_ids.push(internal_id);
+                wal_seqs.push(doc.wal_seq);
+                vectors.extend_from_slice(&doc.vector);
+                doc_ids.push(doc.doc_id.clone());
+                attributes.push(doc.attributes.clone());
+            }
+
+            ClusterBlock {
+                cluster_id: cid as u32,
+                vector_dim: dim_u32,
+                flags: 0,
+                internal_ids,
+                wal_seqs,
+                vectors,
+                doc_ids,
+                attributes,
+            }
+        })
+        .collect();
+
+    Ok((kmeans, blocks))
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::{RngExt, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::*;
+
+    #[test]
+    fn parallel_sharded_and_monolithic_builders_are_consistent() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0xB1D_0001);
+        let dim = 64usize;
+        let n = 400usize;
+        let docs: Vec<IndexDocument> = (0..n)
+            .map(|i| {
+                let mut attrs = BTreeMap::new();
+                attrs.insert("idx".to_string(), AttrValue::Int(i as i64));
+                IndexDocument {
+                    doc_id: format!("doc-{:04}", (i * 37) % n),
+                    wal_seq: (i as u64) + 1,
+                    vector: (0..dim)
+                        .map(|_| rng.random_range(-1.0f32..1.0f32))
+                        .collect(),
+                    attributes: attrs,
+                }
+            })
+            .collect();
+
+        let cfg = IvfBuildConfig {
+            cluster_count: Some(16),
+            max_iters: 10,
+            seed: 99,
+        };
+
+        for metric in [
+            DistanceMetric::Cosine,
+            DistanceMetric::L2,
+            DistanceMetric::DotProduct,
+        ] {
+            let mono =
+                build_ivf_index_with_bq(&docs, dim, metric, cfg, true, DEFAULT_ROTATION_SEED)
+                    .unwrap();
+            let sharded = build_sharded_ivf_index(
+                "test_ns",
+                &docs,
+                dim,
+                metric,
+                cfg,
+                true,
+                DEFAULT_ROTATION_SEED,
+            )
+            .unwrap();
+
+            assert_eq!(mono.cluster_count, 16);
+            assert_eq!(sharded.cluster_count, 16);
+            assert_eq!(mono.doc_count, n as u64);
+            assert_eq!(sharded.doc_count, n as u64);
+            assert_eq!(mono.blocks, sharded.blocks);
+            assert_eq!(mono.centroids.centroids, sharded.centroids.centroids);
+            assert_eq!(sharded.objects_to_upload.len(), 32);
+            assert_eq!(sharded.clusters_rewritten, 16);
+            assert_eq!(sharded.clusters_reused, 0);
+        }
+    }
 }

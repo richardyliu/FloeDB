@@ -30,6 +30,7 @@ use floe_index_vec::{
     DEFAULT_ROTATION_SEED,
 };
 use floe_indexer::{BackgroundIndexer, Indexer, IndexerConfig};
+use floe_query::engine::{DEFAULT_RRF_BM25_WEIGHT, DEFAULT_RRF_VECTOR_WEIGHT};
 use floe_query::{FloeQueryEngine, QueryEngine};
 use floe_storage::{InstrumentedObjectStore, LatencyProfile, LocalFsObjectStore, ObjectStore};
 use floe_wal::ManifestStore;
@@ -91,13 +92,13 @@ impl Default for GistBenchConfig {
     fn default() -> Self {
         Self {
             gist_dir: PathBuf::from(DEFAULT_GIST1M_DIR),
-            base_limit: None,
+            base_limit: Some(200_000),
             queries: 100,
             top_k: 10,
-            clusters: 2048,
+            clusters: 1024,
             max_iters: 8,
             synthetic_rtt_ms: 40,
-            chunk_size: 128 * 1024,
+            chunk_size: 256 * 1024,
             n_probe_sweep: vec![4, 8, 16, 32, 64],
             bq_oversample_sweep: vec![4, 8, 12, 16],
             default_bq_oversample: 12,
@@ -770,7 +771,7 @@ impl Default for BeirHybridConfig {
             ann_oversample_n_probe: 64,
             rrf_k: 60.0,
             synthetic_rtt_ms: 40,
-            chunk_size: 128 * 1024,
+            chunk_size: 256 * 1024,
             max_eval_queries: None,
             cold_latency_queries: 100,
             ann_sweep_queries: 100,
@@ -1042,6 +1043,7 @@ enum BeirRetrievalMode {
     PureBm25,
     PureVector,
     HybridRrf,
+    HybridWeightedRrf,
 }
 
 impl BeirRetrievalMode {
@@ -1050,6 +1052,7 @@ impl BeirRetrievalMode {
             BeirRetrievalMode::PureBm25 => "bm25_only".to_string(),
             BeirRetrievalMode::PureVector => format!("vector_only_np{n_probe}"),
             BeirRetrievalMode::HybridRrf => format!("hybrid_rrf_np{n_probe}"),
+            BeirRetrievalMode::HybridWeightedRrf => format!("hybrid_weighted_rrf_np{n_probe}"),
         }
     }
 }
@@ -1255,11 +1258,18 @@ pub async fn run_beir_hybrid_benchmark(config: BeirHybridConfig) -> Result<BeirH
         .min(ptr.cluster_count as usize)
         .max(1);
     mode_plan.push((BeirRetrievalMode::HybridRrf, hybrid_np));
+    mode_plan.push((BeirRetrievalMode::HybridWeightedRrf, hybrid_np));
 
     let cold_sample_indices = stratified_indices(eval_queries.len(), config.cold_latency_queries);
     let mut retrieval_modes = Vec::with_capacity(mode_plan.len());
 
     for (mode, n_probe) in mode_plan {
+        let mode_engine = match mode {
+            BeirRetrievalMode::HybridWeightedRrf => base_engine
+                .clone()
+                .with_rrf_weights(DEFAULT_RRF_VECTOR_WEIGHT, DEFAULT_RRF_BM25_WEIGHT),
+            _ => base_engine.clone().with_unweighted_rrf(),
+        };
         let build_req = |q: &BeirRecord, consistency: ConsistencyLevel| -> QueryRequest {
             match mode {
                 BeirRetrievalMode::PureBm25 => QueryRequest {
@@ -1288,21 +1298,23 @@ pub async fn run_beir_hybrid_benchmark(config: BeirHybridConfig) -> Result<BeirH
                     include_attributes: false,
                     include_vectors: false,
                 },
-                BeirRetrievalMode::HybridRrf => QueryRequest {
-                    namespace: ns.to_string(),
-                    vector: Some(q.vector.clone()),
-                    text_query: Some(TextQuery {
-                        field: "body".into(),
-                        query: q.text.clone(),
-                        boost: Some(1.0),
-                    }),
-                    filter: None,
-                    top_k: config.top_k,
-                    n_probe: Some(n_probe),
-                    consistency,
-                    include_attributes: false,
-                    include_vectors: false,
-                },
+                BeirRetrievalMode::HybridRrf | BeirRetrievalMode::HybridWeightedRrf => {
+                    QueryRequest {
+                        namespace: ns.to_string(),
+                        vector: Some(q.vector.clone()),
+                        text_query: Some(TextQuery {
+                            field: "body".into(),
+                            query: q.text.clone(),
+                            boost: Some(1.0),
+                        }),
+                        filter: None,
+                        top_k: config.top_k,
+                        n_probe: Some(n_probe),
+                        consistency,
+                        include_attributes: false,
+                        include_vectors: false,
+                    }
+                }
             }
         };
 
@@ -1319,11 +1331,11 @@ pub async fn run_beir_hybrid_benchmark(config: BeirHybridConfig) -> Result<BeirH
         for &idx in &cold_sample_indices {
             let q = &eval_queries[idx];
             cache.evict_all().await;
-            base_engine.clear_manifest_cache();
+            mode_engine.clear_manifest_cache();
             store.reset_metrics();
             store.inner().reset_key_stats();
 
-            let resp = base_engine
+            let resp = mode_engine
                 .query(build_req(q, ConsistencyLevel::Strong))
                 .await?;
             let bq_io = store.inner().stats_for_bq();
@@ -1348,7 +1360,7 @@ pub async fn run_beir_hybrid_benchmark(config: BeirHybridConfig) -> Result<BeirH
         let mut blocks_pruned_sum = 0usize;
 
         for q in &eval_queries {
-            let resp = base_engine
+            let resp = mode_engine
                 .query(build_req(q, ConsistencyLevel::Eventual))
                 .await?;
             let ranked: Vec<DocId> = resp.hits.into_iter().map(|h| h.id).collect();
@@ -1362,7 +1374,9 @@ pub async fn run_beir_hybrid_benchmark(config: BeirHybridConfig) -> Result<BeirH
         // Capture Block-Max WAND block decode/prune stats for BM25/Hybrid modes on cached data
         if matches!(
             mode,
-            BeirRetrievalMode::PureBm25 | BeirRetrievalMode::HybridRrf
+            BeirRetrievalMode::PureBm25
+                | BeirRetrievalMode::HybridRrf
+                | BeirRetrievalMode::HybridWeightedRrf
         ) {
             for &idx in &cold_sample_indices {
                 let q = &eval_queries[idx];
@@ -1388,7 +1402,7 @@ pub async fn run_beir_hybrid_benchmark(config: BeirHybridConfig) -> Result<BeirH
         for &idx in &cold_sample_indices {
             let q = &eval_queries[idx];
             cache.evict_ram().await;
-            let resp = base_engine
+            let resp = mode_engine
                 .query(build_req(q, ConsistencyLevel::Eventual))
                 .await?;
             warm_rtts_sum += resp.stats.obj_store_rtts;
@@ -1398,7 +1412,7 @@ pub async fn run_beir_hybrid_benchmark(config: BeirHybridConfig) -> Result<BeirH
         // Prime RAM once for `cold_sample_indices`
         for &idx in &cold_sample_indices {
             let q = &eval_queries[idx];
-            let _ = base_engine
+            let _ = mode_engine
                 .query(build_req(q, ConsistencyLevel::Eventual))
                 .await?;
         }
@@ -1408,7 +1422,7 @@ pub async fn run_beir_hybrid_benchmark(config: BeirHybridConfig) -> Result<BeirH
         let mut hot_rtts_sum = 0u64;
         for &idx in &cold_sample_indices {
             let q = &eval_queries[idx];
-            let resp = base_engine
+            let resp = mode_engine
                 .query(build_req(q, ConsistencyLevel::Eventual))
                 .await?;
             hot_rtts_sum += resp.stats.obj_store_rtts;
@@ -1432,7 +1446,10 @@ pub async fn run_beir_hybrid_benchmark(config: BeirHybridConfig) -> Result<BeirH
             mode: mode.label(n_probe),
             n_probe,
             bq_oversample: config.default_bq_oversample,
-            rrf_k: if matches!(mode, BeirRetrievalMode::HybridRrf) {
+            rrf_k: if matches!(
+                mode,
+                BeirRetrievalMode::HybridRrf | BeirRetrievalMode::HybridWeightedRrf
+            ) {
                 config.rrf_k
             } else {
                 0.0
@@ -1682,7 +1699,11 @@ mod tests {
         let report = run_beir_hybrid_benchmark(cfg).await.expect("run mini beir");
         assert_eq!(report.corpus_docs, 40);
         assert_eq!(report.evaluated_qrel_queries, 1);
-        assert_eq!(report.retrieval_modes.len(), 3);
+        assert_eq!(report.retrieval_modes.len(), 4);
+        assert!(report
+            .retrieval_modes
+            .iter()
+            .any(|m| m.mode == "hybrid_weighted_rrf_np4"));
         for m in &report.retrieval_modes {
             assert!(
                 m.ndcg_at_10 > 0.5,

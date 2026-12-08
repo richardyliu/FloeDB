@@ -152,6 +152,17 @@ pub fn extract_centroids_cluster_keys(key: &str, data: &[u8]) -> Result<Vec<Stri
 
     let cluster_count = read_u32_le(key, payload, 16)? as usize;
     let vector_dim = read_u32_le(key, payload, 20)? as usize;
+    let centroid_dtype = payload[27];
+    let centroid_elem_bytes = match centroid_dtype {
+        0 => 4usize,
+        1 => 2usize,
+        other => {
+            return Err(FloeError::CorruptData {
+                key: key.to_string(),
+                reason: format!("unknown centroid_dtype byte {other}"),
+            });
+        }
+    };
     let key_table_len = read_u32_le(key, payload, 40)? as usize;
 
     let dir_bytes_len = cluster_count
@@ -162,7 +173,7 @@ pub fn extract_centroids_cluster_keys(key: &str, data: &[u8]) -> Result<Vec<Stri
         })?;
     let centroid_bytes = cluster_count
         .checked_mul(vector_dim)
-        .and_then(|v| v.checked_mul(4))
+        .and_then(|v| v.checked_mul(centroid_elem_bytes))
         .ok_or_else(|| FloeError::CorruptData {
             key: key.to_string(),
             reason: "v2 centroids matrix byte size overflow".to_string(),

@@ -52,7 +52,7 @@ impl Default for Step4BenchConfig {
             n_probe: 16,
             top_k: 10,
             synthetic_rtt_ms: 40,
-            chunk_size: 128 * 1024,
+            chunk_size: 256 * 1024,
             spfresh_initial_docs: 50_000,
             spfresh_stream_upserts: 50_000,
             spfresh_stream_deletes: 10_000,

@@ -498,3 +498,56 @@ fn write_roaring(bm: &RoaringBitmap, out: &mut Vec<u8>) -> Result<()> {
         .map_err(|e| FloeError::Storage(format!("failed to serialize RoaringBitmap: {e}")))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::verify_attrs_file;
+    use floe_core::{AttributeSchema, DistanceMetric};
+
+    #[test]
+    fn build_attrs_sparse_cluster_ids_preserves_layout_and_doc_counts() {
+        let mut attributes = BTreeMap::new();
+        attributes.insert(
+            "tag".to_string(),
+            AttributeSchema {
+                attr_type: AttributeType::String,
+                filterable: true,
+                fts: false,
+            },
+        );
+        let schema = NamespaceSchema {
+            vector_dim: 4,
+            metric: DistanceMetric::L2,
+            attributes,
+        };
+
+        let c5_docs = vec![
+            BTreeMap::from([("tag".to_string(), AttrValue::String("hit".into()))]),
+            BTreeMap::from([("tag".to_string(), AttrValue::String("miss".into()))]),
+        ];
+        let c12_docs = vec![
+            BTreeMap::from([("tag".to_string(), AttrValue::String("miss".into()))]),
+            BTreeMap::from([("tag".to_string(), AttrValue::String("miss".into()))]),
+            BTreeMap::from([("tag".to_string(), AttrValue::String("hit".into()))]),
+        ];
+        let inputs = vec![
+            AttrClusterInput {
+                cluster_id: 5,
+                attributes: &c5_docs,
+            },
+            AttrClusterInput {
+                cluster_id: 12,
+                attributes: &c12_docs,
+            },
+        ];
+
+        let built = build_attrs_index(&inputs, &schema).expect("build sparse attrs");
+        let summary = verify_attrs_file("attrs.bin", &built.bytes).expect("verify attrs");
+        assert_eq!(summary.cluster_count, 2);
+        assert_eq!(summary.cluster_doc_count(5), Some(2));
+        assert_eq!(summary.cluster_doc_count(12), Some(3));
+        assert_eq!(summary.cluster_doc_count(0), None);
+        assert_eq!(summary.total_doc_count(), 5);
+    }
+}

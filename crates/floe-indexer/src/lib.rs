@@ -1,24 +1,32 @@
 //! Floe async background indexer worker with SPFresh incremental updates and 1-bit BQ.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use floe_core::{
-    index_file_key, index_prefix, is_cluster_key, manifest_key, validate_namespace_id, DocId,
-    FloeError, IndexMeta, IndexPointer, Manifest, NamespaceSchema, Result, RetainedIndex,
-    RetainedWal, WalOp, WalSeq,
+use floe_core::codec::framing::{
+    append_crc32c_footer, CommonHeader, BM25_POSTINGS_HEADER_LEN, MAGIC_BM25_POSTINGS,
 };
-use floe_filter::{build_attrs_index, AttrClusterInput, BuiltAttrsIndex};
-use floe_index_fts::{build_bm25_index, Bm25Config, BuiltBm25Index, FtsDocRecord};
+use floe_core::{
+    index_file_key, index_prefix, is_cluster_key, manifest_key, validate_namespace_id,
+    DistanceMetric, DocId, FloeError, IndexMeta, IndexPointer, Manifest, NamespaceSchema, Result,
+    RetainedIndex, RetainedWal, WalOp, WalSeq,
+};
+use floe_filter::{build_attrs_index, AttrClusterInput, BuiltAttrsIndex, FilterIndexReader};
+use floe_index_fts::{build_bm25_index, Bm25Config, Bm25Dict, BuiltBm25Index, FtsDocRecord};
+use floe_index_vec::spfresh::{
+    apply_spfresh_update_sharded_selective, find_merge_target_cluster_ids,
+    plan_spfresh_dirty_clusters, CleanClusterRef, DocLocatorMap,
+};
 use floe_index_vec::{
     apply_spfresh_update, apply_spfresh_update_sharded, build_ivf_index_with_bq,
-    build_sharded_ivf_index, CentroidsFile, ClusterBlock, IndexDocument, IvfBuildConfig,
-    PostingsFile, PriorClusterState, QuantType, ReusableClusterRef, ShardedObjectUpload,
-    SpfreshConfig, SpfreshTelemetry, StorageLayout, WalDeltaOp, DEFAULT_ROTATION_SEED,
+    build_sharded_ivf_index, CentroidsFile, ClusterBlock, ClusterDirectoryEntry, IndexDocument,
+    IvfBuildConfig, PostingsFile, PriorClusterState, QuantType, ReusableClusterRef,
+    ShardedObjectUpload, SpfreshConfig, SpfreshTelemetry, StorageLayout, WalDeltaOp,
+    DEFAULT_ROTATION_SEED,
 };
 use floe_storage::ObjectStore;
 use floe_wal::{ManifestStore, ObjectStoreManifestStore, WalReader};
@@ -78,6 +86,8 @@ struct AtomicSpfreshTelemetry {
     merges_triggered: AtomicU64,
     clusters_reused: AtomicU64,
     clusters_rewritten: AtomicU64,
+    prior_pst_bytes_read: AtomicU64,
+    total_pst_bytes: AtomicU64,
 }
 
 /// Handle for a spawned background indexer polling loop.
@@ -176,6 +186,8 @@ impl<S: ObjectStore> BackgroundIndexer<S> {
             merges_triggered: self.telemetry.merges_triggered.load(Ordering::Relaxed),
             clusters_reused: self.telemetry.clusters_reused.load(Ordering::Relaxed),
             clusters_rewritten: self.telemetry.clusters_rewritten.load(Ordering::Relaxed),
+            prior_pst_bytes_read: self.telemetry.prior_pst_bytes_read.load(Ordering::Relaxed),
+            total_pst_bytes: self.telemetry.total_pst_bytes.load(Ordering::Relaxed),
         }
     }
 
@@ -192,6 +204,10 @@ impl<S: ObjectStore> BackgroundIndexer<S> {
         self.telemetry
             .clusters_rewritten
             .store(0, Ordering::Relaxed);
+        self.telemetry
+            .prior_pst_bytes_read
+            .store(0, Ordering::Relaxed);
+        self.telemetry.total_pst_bytes.store(0, Ordering::Relaxed);
     }
 
     /// Spawns a background polling loop that periodically calls [`Indexer::index_namespace`]
@@ -270,11 +286,27 @@ impl<S: ObjectStore> BackgroundIndexer<S> {
             });
         }
 
+        self.load_prior_clusters_from_centroids(
+            &prev.prefix,
+            &centroids_key,
+            &centroids,
+            expected_dim,
+        )
+        .await
+    }
+
+    async fn load_prior_clusters_from_centroids(
+        &self,
+        prev_prefix: &str,
+        centroids_key: &str,
+        centroids: &CentroidsFile,
+        expected_dim: usize,
+    ) -> Result<Vec<PriorClusterState>> {
         let expected_dim_u32 = u32::try_from(expected_dim)
             .map_err(|_| FloeError::InvalidQuery("vector_dim exceeds u32".to_string()))?;
 
         if centroids.storage_layout == StorageLayout::Monolithic {
-            let postings_key = index_file_key(&prev.prefix, "postings.bin");
+            let postings_key = index_file_key(prev_prefix, "postings.bin");
             let postings_res = self.store.get(&postings_key).await?;
             let blocks = PostingsFile::decode(
                 &postings_key,
@@ -298,7 +330,7 @@ impl<S: ObjectStore> BackgroundIndexer<S> {
                 let centroid = centroids
                     .centroid(cid)
                     .ok_or_else(|| FloeError::CorruptData {
-                        key: centroids_key.clone(),
+                        key: centroids_key.to_string(),
                         reason: format!("missing centroid row {cid}"),
                     })?
                     .to_vec();
@@ -325,26 +357,51 @@ impl<S: ObjectStore> BackgroundIndexer<S> {
             return Ok(clusters);
         }
 
-        // Cluster-sharded v2 prior snapshot: fetch per-cluster .pst blocks in parallel and
-        // attach ReusableClusterRef whenever keys & BQ parameters remain compatible.
+        let all_indices: Vec<usize> = (0..centroids.directory.len()).collect();
+        let (clusters, _bytes) = self
+            .fetch_cluster_pst_states(
+                prev_prefix,
+                centroids_key,
+                centroids,
+                &all_indices,
+                expected_dim_u32,
+            )
+            .await?;
+        Ok(clusters)
+    }
+
+    async fn fetch_cluster_pst_states(
+        &self,
+        prev_prefix: &str,
+        centroids_key: &str,
+        centroids: &CentroidsFile,
+        dir_indices: &[usize],
+        expected_dim_u32: u32,
+    ) -> Result<(Vec<PriorClusterState>, u64)> {
+        if dir_indices.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
         let enable_bq = self.config.enable_bq;
         let rotation_seed = self.config.rotation_seed;
         let prev_quant_type = centroids.quant_type;
         let prev_rotation_seed = centroids.bq_rotation_seed;
         let prev_layout = centroids.storage_layout;
 
-        let mut fetch_plan = Vec::with_capacity(centroids.directory.len());
-        for (idx, entry) in centroids.directory.iter().enumerate() {
-            let pst_key = centroids.postings_key(entry, &prev.prefix)?;
+        let mut fetch_plan = Vec::with_capacity(dir_indices.len());
+        let mut total_bytes_to_read: u64 = 0;
+        for (pos, &idx) in dir_indices.iter().enumerate() {
+            let entry = centroids.directory[idx];
+            let pst_key = centroids.postings_key(&entry, prev_prefix)?;
             let bq_key_opt = if entry.bq_key_len > 0 {
-                Some(centroids.bq_key(entry, &prev.prefix)?)
+                Some(centroids.bq_key(&entry, prev_prefix)?)
             } else {
                 None
             };
             let centroid = centroids
                 .centroid(idx)
                 .ok_or_else(|| FloeError::CorruptData {
-                    key: centroids_key.clone(),
+                    key: centroids_key.to_string(),
                     reason: format!("missing centroid row {idx}"),
                 })?
                 .to_vec();
@@ -355,12 +412,13 @@ impl<S: ObjectStore> BackgroundIndexer<S> {
                     key: pst_key.clone(),
                     reason: format!("cluster {} postings range overflow", entry.cluster_id),
                 })?;
-            fetch_plan.push((idx, *entry, pst_key, bq_key_opt, centroid, end));
+            total_bytes_to_read = total_bytes_to_read.saturating_add(entry.postings_len);
+            fetch_plan.push((pos, entry, pst_key, bq_key_opt, centroid, end));
         }
 
         let store = &self.store;
         let mut loaded: Vec<(usize, PriorClusterState)> = stream::iter(fetch_plan.into_iter().map(
-            |(idx, entry, pst_key, bq_key_opt, centroid, end)| async move {
+            |(pos, entry, pst_key, bq_key_opt, centroid, end)| async move {
                 let block_bytes = store
                     .get_range(&pst_key, entry.postings_offset..end)
                     .await?;
@@ -416,7 +474,7 @@ impl<S: ObjectStore> BackgroundIndexer<S> {
                 }
 
                 Ok::<_, FloeError>((
-                    idx,
+                    pos,
                     PriorClusterState {
                         cluster_id: block.cluster_id,
                         centroid,
@@ -431,8 +489,38 @@ impl<S: ObjectStore> BackgroundIndexer<S> {
         .try_collect()
         .await?;
 
-        loaded.sort_by_key(|(idx, _)| *idx);
-        Ok(loaded.into_iter().map(|(_, st)| st).collect())
+        loaded.sort_by_key(|(pos, _)| *pos);
+        Ok((
+            loaded.into_iter().map(|(_, st)| st).collect(),
+            total_bytes_to_read,
+        ))
+    }
+
+    async fn probe_prior_auxiliary_fields(&self, prev_ptr: &IndexPointer) -> Result<bool> {
+        let bm25_dict_key = index_file_key(&prev_ptr.prefix, "bm25_dict.bin");
+        let filter_reader = FilterIndexReader::new(Arc::clone(&self.store));
+
+        let bm25_fut = async {
+            match self.store.get(&bm25_dict_key).await {
+                Ok(res) => {
+                    let dict = Bm25Dict::decode(&bm25_dict_key, &res.bytes)?;
+                    Ok::<bool, FloeError>(!dict.fields.is_empty() || !dict.terms.is_empty())
+                }
+                Err(FloeError::NotFound { .. }) => Ok(false),
+                Err(e) => Err(e),
+            }
+        };
+
+        let attrs_fut = async {
+            match filter_reader.load_summary(prev_ptr).await {
+                Ok(sum) => Ok::<bool, FloeError>(!sum.summary.fields.is_empty()),
+                Err(FloeError::NotFound { .. }) => Ok(false),
+                Err(e) => Err(e),
+            }
+        };
+
+        let (has_fts, has_attrs) = tokio::try_join!(bm25_fut, attrs_fut)?;
+        Ok(has_fts || has_attrs)
     }
 
     async fn read_unindexed_deltas(
@@ -546,56 +634,417 @@ impl<S: ObjectStore> Indexer for BackgroundIndexer<S> {
             monolithic_bq_bytes: Option<Bytes>,
             sharded_uploads: Vec<ShardedObjectUpload>,
             blocks: Vec<ClusterBlock>,
+            doc_locator_map_bytes: Option<Bytes>,
+            skip_full_aux_build: bool,
+            directory_for_empty_aux: Vec<ClusterDirectoryEntry>,
         }
 
         let built = match (manifest.active_index.as_ref(), storage_layout) {
             (Some(prev_ptr), StorageLayout::ClusterSharded) => {
                 // Incremental SPFresh maintenance in v2 cluster-sharded layout (Invariant 7).
-                let prior_clusters = self.load_prior_clusters(ns, prev_ptr, vector_dim).await?;
                 let spfresh_cfg = self.config.spfresh;
                 let ns_owned = ns.to_string();
 
-                let out = tokio::task::spawn_blocking(move || {
-                    apply_spfresh_update_sharded(
-                        &ns_owned,
-                        prior_clusters,
-                        deltas,
-                        vector_dim,
-                        metric,
-                        spfresh_cfg,
-                        enable_bq,
-                        rotation_seed,
-                    )
-                })
-                .await
-                .map_err(|e| {
-                    FloeError::Storage(format!("SPFresh sharded build task failed: {e}"))
-                })??;
+                if prev_ptr.cluster_count == 0 || prev_ptr.doc_count == 0 {
+                    let out = tokio::task::spawn_blocking(move || {
+                        apply_spfresh_update_sharded(
+                            &ns_owned,
+                            Vec::new(),
+                            deltas,
+                            vector_dim,
+                            metric,
+                            spfresh_cfg,
+                            enable_bq,
+                            rotation_seed,
+                        )
+                    })
+                    .await
+                    .map_err(|e| {
+                        FloeError::Storage(format!("SPFresh sharded build task failed: {e}"))
+                    })??;
 
-                self.telemetry
-                    .incremental_updates
-                    .fetch_add(1, Ordering::Relaxed);
-                self.telemetry
-                    .splits_triggered
-                    .fetch_add(out.splits_triggered, Ordering::Relaxed);
-                self.telemetry
-                    .merges_triggered
-                    .fetch_add(out.merges_triggered, Ordering::Relaxed);
-                self.telemetry
-                    .clusters_reused
-                    .fetch_add(out.clusters_reused, Ordering::Relaxed);
-                self.telemetry
-                    .clusters_rewritten
-                    .fetch_add(out.clusters_rewritten, Ordering::Relaxed);
+                    let loc_bytes =
+                        Bytes::from(DocLocatorMap::from_blocks(&out.index.blocks).encode()?);
+                    self.telemetry
+                        .incremental_updates
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.telemetry
+                        .splits_triggered
+                        .fetch_add(out.splits_triggered, Ordering::Relaxed);
+                    self.telemetry
+                        .merges_triggered
+                        .fetch_add(out.merges_triggered, Ordering::Relaxed);
+                    self.telemetry
+                        .clusters_reused
+                        .fetch_add(out.clusters_reused, Ordering::Relaxed);
+                    self.telemetry
+                        .clusters_rewritten
+                        .fetch_add(out.clusters_rewritten, Ordering::Relaxed);
 
-                BuiltIndexArtifacts {
-                    doc_count: out.index.doc_count,
-                    cluster_count: out.index.cluster_count,
-                    centroids_bytes: out.index.centroids_bytes,
-                    monolithic_postings_bytes: None,
-                    monolithic_bq_bytes: None,
-                    sharded_uploads: out.index.objects_to_upload,
-                    blocks: out.index.blocks,
+                    BuiltIndexArtifacts {
+                        doc_count: out.index.doc_count,
+                        cluster_count: out.index.cluster_count,
+                        centroids_bytes: out.index.centroids_bytes,
+                        monolithic_postings_bytes: None,
+                        monolithic_bq_bytes: None,
+                        sharded_uploads: out.index.objects_to_upload,
+                        blocks: out.index.blocks,
+                        doc_locator_map_bytes: Some(loc_bytes),
+                        skip_full_aux_build: false,
+                        directory_for_empty_aux: Vec::new(),
+                    }
+                } else {
+                    let centroids_key = index_file_key(&prev_ptr.prefix, "centroids.bin");
+                    let loc_key = index_file_key(&prev_ptr.prefix, "doc_locator_map.bin");
+                    let (centroids_res, loc_res) =
+                        tokio::join!(self.store.get(&centroids_key), self.store.get(&loc_key));
+                    let centroids_bytes = centroids_res?.bytes;
+                    let centroids = CentroidsFile::decode(&centroids_key, &centroids_bytes)?;
+                    if centroids.vector_dim as usize != vector_dim {
+                        return Err(FloeError::SchemaMismatch {
+                            namespace: ns.to_string(),
+                            reason: format!(
+                                "active index vector_dim {} != schema vector_dim {vector_dim}",
+                                centroids.vector_dim
+                            ),
+                        });
+                    }
+
+                    let total_pst_bytes: u64 =
+                        centroids.directory.iter().map(|e| e.postings_len).sum();
+
+                    let loc_map_opt = match loc_res {
+                        Ok(res) => Some(DocLocatorMap::decode(&loc_key, &res.bytes)?),
+                        Err(FloeError::NotFound { .. }) => None,
+                        Err(e) => return Err(e),
+                    };
+
+                    let schema_has_attrs = !schema_for_aux.attributes.is_empty();
+                    let delta_has_attrs = deltas.iter().any(
+                        |d| matches!(d, WalDeltaOp::Upsert(doc) if !doc.attributes.is_empty()),
+                    );
+
+                    let use_selective = if centroids.storage_layout == StorageLayout::ClusterSharded
+                        && loc_map_opt.is_some()
+                        && !schema_has_attrs
+                        && !delta_has_attrs
+                    {
+                        !self.probe_prior_auxiliary_fields(prev_ptr).await?
+                    } else {
+                        false
+                    };
+
+                    if use_selective {
+                        let locator_map = loc_map_opt.ok_or_else(|| {
+                            FloeError::Storage("missing decoded doc_locator_map".to_string())
+                        })?;
+                        let expected_dim_u32 = u32::try_from(vector_dim).map_err(|_| {
+                            FloeError::InvalidQuery("vector_dim exceeds u32".to_string())
+                        })?;
+
+                        let dir_snapshot = centroids.directory.clone();
+                        let cen_snapshot = centroids.centroids.clone();
+                        let deltas_arc = Arc::new(deltas);
+                        let loc_arc = Arc::new(locator_map);
+
+                        let plan = {
+                            let d_ref = Arc::clone(&deltas_arc);
+                            let l_ref = Arc::clone(&loc_arc);
+                            tokio::task::spawn_blocking(move || {
+                                plan_spfresh_dirty_clusters(
+                                    &dir_snapshot,
+                                    &cen_snapshot,
+                                    vector_dim,
+                                    metric,
+                                    &l_ref,
+                                    &d_ref,
+                                    spfresh_cfg,
+                                )
+                            })
+                            .await
+                            .map_err(|e| {
+                                FloeError::Storage(format!("SPFresh plan task failed: {e}"))
+                            })??
+                        };
+
+                        let cid_to_dir_idx: HashMap<u32, usize> = centroids
+                            .directory
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| (e.cluster_id, i))
+                            .collect();
+
+                        // Also include any cluster whose existing BQ/layout config is not reusable
+                        // under the current IndexerConfig.
+                        let mut stage_a_cids: HashSet<u32> =
+                            plan.stage_a_load_cluster_ids.iter().copied().collect();
+                        for entry in &centroids.directory {
+                            let pst_key = centroids.postings_key(entry, &prev_ptr.prefix)?;
+                            let bq_key_opt = if entry.bq_key_len > 0 {
+                                Some(centroids.bq_key(entry, &prev_ptr.prefix)?)
+                            } else {
+                                None
+                            };
+                            let reusable = is_cluster_key(&pst_key)
+                                && (!enable_bq
+                                    || (centroids.quant_type == QuantType::Rabitq1Bit
+                                        && centroids.bq_rotation_seed == rotation_seed
+                                        && entry.bq_len > 0
+                                        && bq_key_opt.as_deref().is_some_and(is_cluster_key)));
+                            if !reusable {
+                                stage_a_cids.insert(entry.cluster_id);
+                            }
+                        }
+
+                        let mut stage_a_indices: Vec<usize> = stage_a_cids
+                            .iter()
+                            .filter_map(|cid| cid_to_dir_idx.get(cid).copied())
+                            .collect();
+                        stage_a_indices.sort_unstable();
+
+                        let (stage_a_loaded, stage_a_bytes) = self
+                            .fetch_cluster_pst_states(
+                                &prev_ptr.prefix,
+                                &centroids_key,
+                                &centroids,
+                                &stage_a_indices,
+                                expected_dim_u32,
+                            )
+                            .await?;
+
+                        // Stage B: compute nearest surviving centroids for merge reassignments;
+                        // fetch any clean merge-target cluster `.pst`s on demand.
+                        let (raw_stage_b_targets, mut loaded_clusters) = if plan
+                            .merge_source_cluster_ids
+                            .is_empty()
+                        {
+                            (Vec::new(), stage_a_loaded)
+                        } else {
+                            let dir_snapshot = centroids.directory.clone();
+                            let cen_snapshot = centroids.centroids.clone();
+                            let d_ref = Arc::clone(&deltas_arc);
+                            let plan_c = plan.clone();
+                            let stage_a_arc = Arc::new(stage_a_loaded);
+                            let targets = {
+                                let sa = Arc::clone(&stage_a_arc);
+                                tokio::task::spawn_blocking(move || {
+                                    find_merge_target_cluster_ids(
+                                        &dir_snapshot,
+                                        &cen_snapshot,
+                                        vector_dim,
+                                        metric,
+                                        &sa,
+                                        &plan_c,
+                                        &d_ref,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| {
+                                    FloeError::Storage(format!("SPFresh stage-B plan failed: {e}"))
+                                })??
+                            };
+                            let stage_a_back = Arc::try_unwrap(stage_a_arc).map_err(|_| {
+                                FloeError::Storage("stage_a Arc unwrap failed".to_string())
+                            })?;
+                            (targets, stage_a_back)
+                        };
+
+                        let mut loaded_cid_set = stage_a_cids;
+                        let mut stage_b_indices = Vec::new();
+                        for cid in raw_stage_b_targets {
+                            if loaded_cid_set.insert(cid) {
+                                if let Some(&idx) = cid_to_dir_idx.get(&cid) {
+                                    stage_b_indices.push(idx);
+                                }
+                            }
+                        }
+                        stage_b_indices.sort_unstable();
+
+                        let (stage_b_loaded, stage_b_bytes) = self
+                            .fetch_cluster_pst_states(
+                                &prev_ptr.prefix,
+                                &centroids_key,
+                                &centroids,
+                                &stage_b_indices,
+                                expected_dim_u32,
+                            )
+                            .await?;
+                        loaded_clusters.extend(stage_b_loaded);
+
+                        let mut clean_clusters = Vec::with_capacity(
+                            centroids
+                                .directory
+                                .len()
+                                .saturating_sub(loaded_cid_set.len()),
+                        );
+                        for (idx, entry) in centroids.directory.iter().enumerate() {
+                            if loaded_cid_set.contains(&entry.cluster_id) {
+                                continue;
+                            }
+                            let pst_key = centroids.postings_key(entry, &prev_ptr.prefix)?;
+                            let bq_key_opt = if entry.bq_key_len > 0 {
+                                Some(centroids.bq_key(entry, &prev_ptr.prefix)?)
+                            } else {
+                                None
+                            };
+                            let centroid = centroids
+                                .centroid(idx)
+                                .ok_or_else(|| FloeError::CorruptData {
+                                    key: centroids_key.clone(),
+                                    reason: format!("missing centroid row {idx}"),
+                                })?
+                                .to_vec();
+                            clean_clusters.push(CleanClusterRef {
+                                cluster_id: entry.cluster_id,
+                                centroid,
+                                doc_count: entry.doc_count,
+                                attr_offset_idx: entry.attr_offset_idx,
+                                prior_ref: ReusableClusterRef {
+                                    postings_key: pst_key,
+                                    postings_offset: entry.postings_offset,
+                                    postings_len: entry.postings_len,
+                                    bq_key: if enable_bq { bq_key_opt } else { None },
+                                    bq_offset: if enable_bq { entry.bq_offset } else { 0 },
+                                    bq_len: if enable_bq { entry.bq_len } else { 0 },
+                                },
+                            });
+                        }
+
+                        let deltas_owned = Arc::try_unwrap(deltas_arc).map_err(|_| {
+                            FloeError::Storage("deltas Arc unwrap failed".to_string())
+                        })?;
+                        let loc_owned = Arc::try_unwrap(loc_arc).map_err(|_| {
+                            FloeError::Storage("locator_map Arc unwrap failed".to_string())
+                        })?;
+
+                        let out = tokio::task::spawn_blocking(move || {
+                            apply_spfresh_update_sharded_selective(
+                                &ns_owned,
+                                loaded_clusters,
+                                clean_clusters,
+                                Some(&loc_owned),
+                                deltas_owned,
+                                vector_dim,
+                                metric,
+                                spfresh_cfg,
+                                enable_bq,
+                                rotation_seed,
+                            )
+                        })
+                        .await
+                        .map_err(|e| {
+                            FloeError::Storage(format!(
+                                "SPFresh selective sharded build task failed: {e}"
+                            ))
+                        })??;
+
+                        let prior_read = stage_a_bytes.saturating_add(stage_b_bytes);
+                        self.telemetry
+                            .prior_pst_bytes_read
+                            .fetch_add(prior_read, Ordering::Relaxed);
+                        self.telemetry
+                            .total_pst_bytes
+                            .fetch_add(total_pst_bytes, Ordering::Relaxed);
+                        self.telemetry
+                            .incremental_updates
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.telemetry
+                            .splits_triggered
+                            .fetch_add(out.splits_triggered, Ordering::Relaxed);
+                        self.telemetry
+                            .merges_triggered
+                            .fetch_add(out.merges_triggered, Ordering::Relaxed);
+                        self.telemetry
+                            .clusters_reused
+                            .fetch_add(out.clusters_reused, Ordering::Relaxed);
+                        self.telemetry
+                            .clusters_rewritten
+                            .fetch_add(out.clusters_rewritten, Ordering::Relaxed);
+
+                        let loc_bytes = Bytes::from(out.doc_locator_map.encode()?);
+                        let dir_for_empty = out.index.centroids.directory.clone();
+
+                        BuiltIndexArtifacts {
+                            doc_count: out.index.doc_count,
+                            cluster_count: out.index.cluster_count,
+                            centroids_bytes: out.index.centroids_bytes,
+                            monolithic_postings_bytes: None,
+                            monolithic_bq_bytes: None,
+                            sharded_uploads: out.index.objects_to_upload,
+                            blocks: out.index.blocks,
+                            doc_locator_map_bytes: Some(loc_bytes),
+                            skip_full_aux_build: true,
+                            directory_for_empty_aux: dir_for_empty,
+                        }
+                    } else {
+                        // Full load fallback (auxiliary fields present, monolithic prior, or
+                        // missing doc_locator_map.bin).
+                        let prior_clusters = self
+                            .load_prior_clusters_from_centroids(
+                                &prev_ptr.prefix,
+                                &centroids_key,
+                                &centroids,
+                                vector_dim,
+                            )
+                            .await?;
+
+                        if centroids.storage_layout == StorageLayout::ClusterSharded {
+                            self.telemetry
+                                .prior_pst_bytes_read
+                                .fetch_add(total_pst_bytes, Ordering::Relaxed);
+                            self.telemetry
+                                .total_pst_bytes
+                                .fetch_add(total_pst_bytes, Ordering::Relaxed);
+                        }
+
+                        let out = tokio::task::spawn_blocking(move || {
+                            apply_spfresh_update_sharded(
+                                &ns_owned,
+                                prior_clusters,
+                                deltas,
+                                vector_dim,
+                                metric,
+                                spfresh_cfg,
+                                enable_bq,
+                                rotation_seed,
+                            )
+                        })
+                        .await
+                        .map_err(|e| {
+                            FloeError::Storage(format!("SPFresh sharded build task failed: {e}"))
+                        })??;
+
+                        let loc_bytes =
+                            Bytes::from(DocLocatorMap::from_blocks(&out.index.blocks).encode()?);
+                        self.telemetry
+                            .incremental_updates
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.telemetry
+                            .splits_triggered
+                            .fetch_add(out.splits_triggered, Ordering::Relaxed);
+                        self.telemetry
+                            .merges_triggered
+                            .fetch_add(out.merges_triggered, Ordering::Relaxed);
+                        self.telemetry
+                            .clusters_reused
+                            .fetch_add(out.clusters_reused, Ordering::Relaxed);
+                        self.telemetry
+                            .clusters_rewritten
+                            .fetch_add(out.clusters_rewritten, Ordering::Relaxed);
+
+                        BuiltIndexArtifacts {
+                            doc_count: out.index.doc_count,
+                            cluster_count: out.index.cluster_count,
+                            centroids_bytes: out.index.centroids_bytes,
+                            monolithic_postings_bytes: None,
+                            monolithic_bq_bytes: None,
+                            sharded_uploads: out.index.objects_to_upload,
+                            blocks: out.index.blocks,
+                            doc_locator_map_bytes: Some(loc_bytes),
+                            skip_full_aux_build: false,
+                            directory_for_empty_aux: Vec::new(),
+                        }
+                    }
                 }
             }
             (Some(prev_ptr), StorageLayout::Monolithic) => {
@@ -638,6 +1087,9 @@ impl<S: ObjectStore> Indexer for BackgroundIndexer<S> {
                     monolithic_bq_bytes: out.index.bq_bytes,
                     sharded_uploads: Vec::new(),
                     blocks: out.index.blocks,
+                    doc_locator_map_bytes: None,
+                    skip_full_aux_build: false,
+                    directory_for_empty_aux: Vec::new(),
                 }
             }
             (None, StorageLayout::ClusterSharded) => {
@@ -660,6 +1112,7 @@ impl<S: ObjectStore> Indexer for BackgroundIndexer<S> {
                 .await
                 .map_err(|e| FloeError::Storage(format!("sharded IVF build task failed: {e}")))??;
 
+                let loc_bytes = Bytes::from(DocLocatorMap::from_blocks(&built.blocks).encode()?);
                 self.telemetry
                     .global_kmeans_runs
                     .fetch_add(1, Ordering::Relaxed);
@@ -675,6 +1128,9 @@ impl<S: ObjectStore> Indexer for BackgroundIndexer<S> {
                     monolithic_bq_bytes: None,
                     sharded_uploads: built.objects_to_upload,
                     blocks: built.blocks,
+                    doc_locator_map_bytes: Some(loc_bytes),
+                    skip_full_aux_build: false,
+                    directory_for_empty_aux: Vec::new(),
                 }
             }
             (None, StorageLayout::Monolithic) => {
@@ -710,6 +1166,9 @@ impl<S: ObjectStore> Indexer for BackgroundIndexer<S> {
                     monolithic_bq_bytes: built.bq_bytes,
                     sharded_uploads: Vec::new(),
                     blocks: built.blocks,
+                    doc_locator_map_bytes: None,
+                    skip_full_aux_build: false,
+                    directory_for_empty_aux: Vec::new(),
                 }
             }
         };
@@ -721,12 +1180,25 @@ impl<S: ObjectStore> Indexer for BackgroundIndexer<S> {
         let built_bq_bytes = built.monolithic_bq_bytes;
         let sharded_uploads = built.sharded_uploads;
         let built_blocks = built.blocks;
+        let doc_locator_map_bytes = built.doc_locator_map_bytes;
+        let skip_full_aux_build = built.skip_full_aux_build;
+        let directory_for_empty_aux = built.directory_for_empty_aux;
 
-        let (built_bm25, built_attrs) = tokio::task::spawn_blocking(move || {
-            build_auxiliary_indexes(&built_blocks, built_doc_count, &schema_for_aux, bm25_cfg)
-        })
-        .await
-        .map_err(|e| FloeError::Storage(format!("auxiliary index build task failed: {e}")))??;
+        let (built_bm25, built_attrs) = if skip_full_aux_build {
+            tokio::task::spawn_blocking(move || {
+                build_empty_auxiliary_indexes(&directory_for_empty_aux, built_doc_count, bm25_cfg)
+            })
+            .await
+            .map_err(|e| {
+                FloeError::Storage(format!("empty auxiliary index build task failed: {e}"))
+            })??
+        } else {
+            tokio::task::spawn_blocking(move || {
+                build_auxiliary_indexes(&built_blocks, built_doc_count, &schema_for_aux, bm25_cfg)
+            })
+            .await
+            .map_err(|e| FloeError::Storage(format!("auxiliary index build task failed: {e}")))??
+        };
 
         let index_id = Ulid::generate().to_string();
         let prefix = index_prefix(ns, &index_id);
@@ -802,6 +1274,13 @@ impl<S: ObjectStore> Indexer for BackgroundIndexer<S> {
                 )?;
             }
             (None, _) => {
+                let loc_fut = async {
+                    if let Some(loc_bytes) = doc_locator_map_bytes {
+                        let loc_key = index_file_key(&prefix, "doc_locator_map.bin");
+                        self.store.put_if_not_exists(&loc_key, loc_bytes).await?;
+                    }
+                    Ok::<(), FloeError>(())
+                };
                 tokio::try_join!(
                     self.store
                         .put_if_not_exists(&centroids_key, built_centroids_bytes),
@@ -811,6 +1290,7 @@ impl<S: ObjectStore> Indexer for BackgroundIndexer<S> {
                         .put_if_not_exists(&bm25_postings_key, built_bm25.postings_bytes),
                     self.store.put_if_not_exists(&attrs_key, built_attrs.bytes),
                     self.store.put_if_not_exists(&meta_key, meta_bytes),
+                    loc_fut,
                 )?;
             }
         }
@@ -938,6 +1418,58 @@ fn build_auxiliary_indexes(
 
     let built_bm25 = build_bm25_index(&fts_docs, schema, bm25_cfg)?;
     let built_attrs = build_attrs_index(&attr_clusters, schema)?;
+    Ok((built_bm25, built_attrs))
+}
+
+fn build_empty_auxiliary_indexes(
+    directory: &[ClusterDirectoryEntry],
+    doc_count: u64,
+    bm25_cfg: Bm25Config,
+) -> Result<(BuiltBm25Index, BuiltAttrsIndex)> {
+    let mut postings_buf = Vec::with_capacity((BM25_POSTINGS_HEADER_LEN as usize) + 4);
+    CommonHeader::new(MAGIC_BM25_POSTINGS, BM25_POSTINGS_HEADER_LEN).write_to(&mut postings_buf);
+    let doc_lens_offset = postings_buf.len() as u64;
+    let doc_locator_offset = postings_buf.len() as u64;
+    append_crc32c_footer(&mut postings_buf);
+
+    let dict = Bm25Dict {
+        total_docs: doc_count,
+        avg_doc_len: 0.0,
+        k1: bm25_cfg.k1,
+        b: bm25_cfg.b,
+        terms: Vec::new(),
+        fields: Vec::new(),
+        doc_lens_offset,
+        doc_lens_len: 0,
+        doc_locator_offset,
+        doc_locator_len: 0,
+    };
+    let built_bm25 = BuiltBm25Index {
+        dict_bytes: Bytes::from(dict.encode()?),
+        postings_bytes: Bytes::from(postings_buf),
+        term_count: 0,
+        total_docs: doc_count,
+    };
+
+    let max_dc = directory
+        .iter()
+        .map(|e| e.doc_count as usize)
+        .max()
+        .unwrap_or(0);
+    let empty_attrs = vec![BTreeMap::new(); max_dc];
+    let attr_clusters: Vec<AttrClusterInput<'_>> = directory
+        .iter()
+        .map(|e| AttrClusterInput {
+            cluster_id: e.cluster_id,
+            attributes: &empty_attrs[..e.doc_count as usize],
+        })
+        .collect();
+    let empty_schema = NamespaceSchema {
+        vector_dim: 1,
+        metric: DistanceMetric::Cosine,
+        attributes: BTreeMap::new(),
+    };
+    let built_attrs = build_attrs_index(&attr_clusters, &empty_schema)?;
     Ok((built_bm25, built_attrs))
 }
 
@@ -2058,5 +2590,305 @@ mod tests {
             .unwrap();
         assert!(hits.iter().any(|h| h.doc_id.starts_with("inc-")));
         assert_eq!(store.immutability_violations(), 0);
+    }
+
+    #[tokio::test]
+    async fn selective_spfresh_pure_vector_reads_under_15_pct_and_handles_missing_aux_files() {
+        use rand::{RngExt, SeedableRng};
+        use rand_chacha::ChaCha8Rng;
+
+        let dim = 32usize;
+        let num_centers = 32usize;
+        let store = Arc::new(InstrumentedObjectStore::new(InMemoryObjectStore::new()));
+        let wal = GroupCommitWalWriter::with_default_config(Arc::clone(&store));
+        wal.create_namespace(
+            "ns_pure_sel",
+            NamespaceSchema {
+                vector_dim: dim,
+                metric: DistanceMetric::Cosine,
+                attributes: BTreeMap::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut rng = ChaCha8Rng::seed_from_u64(9191);
+        let mut centers = Vec::with_capacity(num_centers * dim);
+        for _ in 0..num_centers * dim {
+            centers.push(rng.random_range(-1.0f32..1.0f32));
+        }
+
+        let mut docs = Vec::with_capacity(640);
+        for i in 0..640usize {
+            let c = i % num_centers;
+            let v: Vec<f32> = (0..dim)
+                .map(|d| centers[c * dim + d] + rng.random_range(-0.04f32..0.04f32))
+                .collect();
+            docs.push(IndexDocument {
+                doc_id: format!("doc-{i:04}"),
+                wal_seq: 0,
+                vector: v,
+                attributes: BTreeMap::new(),
+            });
+        }
+
+        // Directly publish a pure-vector sharded snapshot WITHOUT bm25_dict.bin / attrs.bin
+        // to verify FloeError::NotFound on prior aux files is treated as 0 prior aux fields.
+        let built = build_sharded_ivf_index(
+            "ns_pure_sel",
+            &docs,
+            dim,
+            DistanceMetric::Cosine,
+            IvfBuildConfig {
+                cluster_count: Some(32),
+                max_iters: 12,
+                seed: 9191,
+            },
+            true,
+            DEFAULT_ROTATION_SEED,
+        )
+        .unwrap();
+        let loc_bytes = Bytes::from(DocLocatorMap::from_blocks(&built.blocks).encode().unwrap());
+
+        let init_id = Ulid::generate().to_string();
+        let init_prefix = index_prefix("ns_pure_sel", &init_id);
+        for obj in &built.objects_to_upload {
+            store
+                .put_if_not_exists(&obj.key, obj.bytes.clone())
+                .await
+                .unwrap();
+        }
+        store
+            .put_if_not_exists(
+                &index_file_key(&init_prefix, "centroids.bin"),
+                built.centroids_bytes.clone(),
+            )
+            .await
+            .unwrap();
+        store
+            .put_if_not_exists(
+                &index_file_key(&init_prefix, "doc_locator_map.bin"),
+                loc_bytes,
+            )
+            .await
+            .unwrap();
+
+        let mstore = ObjectStoreManifestStore::new(Arc::clone(&store));
+        let (mut m, etag) = mstore.load("ns_pure_sel").await.unwrap();
+        m.generation += 1;
+        m.active_index = Some(IndexPointer {
+            index_id: init_id,
+            prefix: init_prefix,
+            indexed_wal_seq: 0,
+            doc_count: built.doc_count,
+            cluster_count: built.cluster_count,
+        });
+        mstore.commit_cas(&m, &etag).await.unwrap();
+
+        // Append a localized batch (insert 16 docs near center 0 -> split, delete 80% of one cluster -> merge).
+        let mut ops = Vec::new();
+        for j in 0..16usize {
+            let v: Vec<f32> = (0..dim)
+                .map(|d| centers[d] + rng.random_range(-0.02f32..0.02f32))
+                .collect();
+            ops.push(WalOp::Upsert {
+                id: format!("sel-inc-{j:02}"),
+                vector: v,
+                attributes: BTreeMap::new(),
+            });
+        }
+        let merge_target_block = built
+            .blocks
+            .iter()
+            .find(|b| b.doc_count() >= 10 && !b.doc_ids.iter().any(|id| id == "doc-0000"))
+            .expect("cluster to delete from");
+        let del_ids: Vec<String> = merge_target_block
+            .doc_ids
+            .iter()
+            .take((merge_target_block.doc_count() * 8) / 10)
+            .cloned()
+            .collect();
+        for del_id in &del_ids {
+            ops.push(WalOp::DeleteTombstone { id: del_id.clone() });
+        }
+        wal.append_batch("ns_pure_sel", ops).await.unwrap();
+
+        let indexer = BackgroundIndexer::new(
+            Arc::clone(&store),
+            IndexerConfig {
+                spfresh: SpfreshConfig {
+                    s_max: 28,
+                    s_min: 5,
+                    tombstone_ratio_threshold: 0.30,
+                    seed: 9191,
+                },
+                ..Default::default()
+            },
+        );
+        indexer.reset_telemetry();
+        let ptr2 = indexer
+            .index_namespace("ns_pure_sel")
+            .await
+            .unwrap()
+            .expect("selective snapshot");
+
+        let telem = indexer.telemetry_snapshot();
+        assert_eq!(telem.global_kmeans_runs, 0);
+        assert_eq!(telem.incremental_updates, 1);
+        assert!(telem.clusters_reused >= 28);
+        assert!(
+            telem.prior_pst_read_ratio() <= 0.15,
+            "expected selective prior_pst_read_ratio <= 0.15, got {:.4} ({} / {})",
+            telem.prior_pst_read_ratio(),
+            telem.prior_pst_bytes_read,
+            telem.total_pst_bytes
+        );
+
+        // Verify doc_locator_map.bin was emitted and matches new doc_count.
+        let new_loc_key = index_file_key(&ptr2.prefix, "doc_locator_map.bin");
+        let new_loc_bytes = store.get(&new_loc_key).await.unwrap().bytes;
+        let new_loc = DocLocatorMap::decode(&new_loc_key, &new_loc_bytes).unwrap();
+        assert_eq!(new_loc.entries.len() as u64, ptr2.doc_count);
+
+        let reader = IvfIndexReader::new(Arc::clone(&store));
+        let hits = reader
+            .search_vector(&ptr2, &centers[0..dim], 10, 4, None)
+            .await
+            .unwrap();
+        assert!(hits.iter().any(|h| h.doc_id.starts_with("sel-inc-")));
+        assert!(!hits.iter().any(|h| del_ids.contains(&h.doc_id)));
+        assert_eq!(store.immutability_violations(), 0);
+    }
+
+    #[tokio::test]
+    async fn selective_spfresh_falls_back_when_locator_map_missing() {
+        use rand::{RngExt, SeedableRng};
+        use rand_chacha::ChaCha8Rng;
+
+        let dim = 16usize;
+        let store = Arc::new(InstrumentedObjectStore::new(InMemoryObjectStore::new()));
+        let wal = GroupCommitWalWriter::with_default_config(Arc::clone(&store));
+        wal.create_namespace(
+            "ns_fallback_loc",
+            NamespaceSchema {
+                vector_dim: dim,
+                metric: DistanceMetric::Cosine,
+                attributes: BTreeMap::new(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut rng = ChaCha8Rng::seed_from_u64(5151);
+        let mut centers = Vec::with_capacity(16 * dim);
+        for _ in 0..16 * dim {
+            centers.push(rng.random_range(-1.0f32..1.0f32));
+        }
+
+        let mut docs = Vec::with_capacity(320);
+        for i in 0..320usize {
+            let c = i % 16;
+            let v: Vec<f32> = (0..dim)
+                .map(|d| centers[c * dim + d] + rng.random_range(-0.05f32..0.05f32))
+                .collect();
+            docs.push(IndexDocument {
+                doc_id: format!("d-{i:04}"),
+                wal_seq: 0,
+                vector: v,
+                attributes: BTreeMap::new(),
+            });
+        }
+        let built = build_sharded_ivf_index(
+            "ns_fallback_loc",
+            &docs,
+            dim,
+            DistanceMetric::Cosine,
+            IvfBuildConfig {
+                cluster_count: Some(16),
+                max_iters: 10,
+                seed: 5151,
+            },
+            true,
+            DEFAULT_ROTATION_SEED,
+        )
+        .unwrap();
+
+        let init_id = Ulid::generate().to_string();
+        let init_prefix = index_prefix("ns_fallback_loc", &init_id);
+        for obj in &built.objects_to_upload {
+            store
+                .put_if_not_exists(&obj.key, obj.bytes.clone())
+                .await
+                .unwrap();
+        }
+        store
+            .put_if_not_exists(
+                &index_file_key(&init_prefix, "centroids.bin"),
+                built.centroids_bytes.clone(),
+            )
+            .await
+            .unwrap();
+        // Deliberately omit doc_locator_map.bin!
+        let mstore = ObjectStoreManifestStore::new(Arc::clone(&store));
+        let (mut m, etag) = mstore.load("ns_fallback_loc").await.unwrap();
+        m.generation += 1;
+        m.active_index = Some(IndexPointer {
+            index_id: init_id,
+            prefix: init_prefix,
+            indexed_wal_seq: 0,
+            doc_count: built.doc_count,
+            cluster_count: built.cluster_count,
+        });
+        mstore.commit_cas(&m, &etag).await.unwrap();
+
+        // Round 1: falls back to full load, emits doc_locator_map.bin on new snapshot.
+        wal.append_batch(
+            "ns_fallback_loc",
+            vec![WalOp::Upsert {
+                id: "inc-1".to_string(),
+                vector: centers[0..dim].to_vec(),
+                attributes: BTreeMap::new(),
+            }],
+        )
+        .await
+        .unwrap();
+
+        let indexer = BackgroundIndexer::with_default_config(Arc::clone(&store));
+        indexer.reset_telemetry();
+        let ptr1 = indexer
+            .index_namespace("ns_fallback_loc")
+            .await
+            .unwrap()
+            .expect("round 1 snapshot");
+        let t1 = indexer.telemetry_snapshot();
+        assert!((t1.prior_pst_read_ratio() - 1.0).abs() < 1e-6);
+        assert!(store
+            .get(&index_file_key(&ptr1.prefix, "doc_locator_map.bin"))
+            .await
+            .is_ok());
+
+        // Round 2: now uses selective load!
+        wal.append_batch(
+            "ns_fallback_loc",
+            vec![WalOp::Upsert {
+                id: "inc-2".to_string(),
+                vector: centers[0..dim].to_vec(),
+                attributes: BTreeMap::new(),
+            }],
+        )
+        .await
+        .unwrap();
+        indexer.reset_telemetry();
+        let _ptr2 = indexer
+            .index_namespace("ns_fallback_loc")
+            .await
+            .unwrap()
+            .expect("round 2 snapshot");
+        let t2 = indexer.telemetry_snapshot();
+        assert!(
+            t2.prior_pst_read_ratio() <= 0.15,
+            "Round 2 should use selective load, got ratio {:.4}",
+            t2.prior_pst_read_ratio()
+        );
     }
 }

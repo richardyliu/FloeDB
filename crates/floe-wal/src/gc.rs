@@ -34,6 +34,7 @@ pub struct GcReport {
     pub manifests_updated: usize,
     pub deleted_wal_objects: usize,
     pub deleted_index_objects: usize,
+    pub deleted_locator_map_objects: usize,
     pub deleted_cluster_objects: usize,
     pub protected_objects: usize,
 }
@@ -315,6 +316,7 @@ pub async fn gc_sweep<S: ObjectStore>(store: &Arc<S>, config: GcConfig) -> Resul
 
         // Delete index data files first and index_meta.json last so age metadata persists
         // if the sweep is interrupted mid-directory.
+        let locator_map_key = index_file_key(&prefix, "doc_locator_map.bin");
         let mut has_meta = false;
         for key in &keys {
             if key == &meta_key {
@@ -323,6 +325,9 @@ pub async fn gc_sweep<S: ObjectStore>(store: &Arc<S>, config: GcConfig) -> Resul
             }
             store.delete(key).await?;
             report.deleted_index_objects += 1;
+            if key == &locator_map_key {
+                report.deleted_locator_map_objects += 1;
+            }
         }
         if has_meta {
             store.delete(&meta_key).await?;
@@ -513,4 +518,204 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use floe_core::{
+        index_file_key, index_prefix, DistanceMetric, FloeError, IndexMeta, IndexPointer,
+        NamespaceSchema, RetainedIndex,
+    };
+    use floe_storage::{InMemoryObjectStore, InstrumentedObjectStore, ObjectStore};
+    use ulid::Ulid;
+
+    use super::*;
+    use crate::writer::{GroupCommitWalWriter, WalWriter};
+
+    async fn put_snapshot_with_locator_map<S: ObjectStore>(
+        store: &Arc<S>,
+        ns: &str,
+        index_id: &str,
+        ts_ms: u64,
+    ) -> IndexPointer {
+        let prefix = index_prefix(ns, index_id);
+        let meta = IndexMeta {
+            index_id: index_id.to_string(),
+            schema_version: 2,
+            indexed_wal_seq: 1,
+            doc_count: 10,
+            cluster_count: 2,
+            vector_dim: 4,
+            metric: DistanceMetric::Cosine,
+            quantization: "rabitq_1bit".to_string(),
+            created_at_ms: ts_ms,
+            storage_layout: Some("cluster_sharded".to_string()),
+        };
+        store
+            .put_if_not_exists(
+                &index_file_key(&prefix, "index_meta.json"),
+                Bytes::from(serde_json::to_vec(&meta).unwrap()),
+            )
+            .await
+            .unwrap();
+        store
+            .put_if_not_exists(
+                &index_file_key(&prefix, "centroids.bin"),
+                Bytes::from_static(b"dummy-centroids"),
+            )
+            .await
+            .unwrap();
+        store
+            .put_if_not_exists(
+                &index_file_key(&prefix, "doc_locator_map.bin"),
+                Bytes::from_static(b"dummy-locator-map"),
+            )
+            .await
+            .unwrap();
+        IndexPointer {
+            index_id: index_id.to_string(),
+            prefix,
+            indexed_wal_seq: 1,
+            doc_count: 10,
+            cluster_count: 2,
+        }
+    }
+
+    #[tokio::test]
+    async fn gc_sweep_protects_and_reclaims_doc_locator_map_theorem3() {
+        let store = Arc::new(InstrumentedObjectStore::new(InMemoryObjectStore::new()));
+        let writer = GroupCommitWalWriter::with_default_config(Arc::clone(&store));
+        writer
+            .create_namespace(
+                "ns_loc",
+                NamespaceSchema {
+                    vector_dim: 4,
+                    metric: DistanceMetric::Cosine,
+                    attributes: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let now = now_ms();
+        let old_ts = now.saturating_sub(30_000);
+
+        let snap_branch = put_snapshot_with_locator_map(
+            &store,
+            "ns_loc",
+            &Ulid::from_parts(old_ts, 1).to_string(),
+            old_ts,
+        )
+        .await;
+        let snap_fresh_ret = put_snapshot_with_locator_map(
+            &store,
+            "ns_loc",
+            &Ulid::from_parts(now, 2).to_string(),
+            now,
+        )
+        .await;
+        let snap_expired = put_snapshot_with_locator_map(
+            &store,
+            "ns_loc",
+            &Ulid::from_parts(old_ts, 3).to_string(),
+            old_ts,
+        )
+        .await;
+        let snap_active = put_snapshot_with_locator_map(
+            &store,
+            "ns_loc",
+            &Ulid::from_parts(now, 4).to_string(),
+            now,
+        )
+        .await;
+
+        // Branch while snap_branch is active so child_loc pins snap_branch/doc_locator_map.bin.
+        let (mut m, etag) = writer.manifest_store().load("ns_loc").await.unwrap();
+        m.generation += 1;
+        m.active_index = Some(snap_branch.clone());
+        writer.manifest_store().commit_cas(&m, &etag).await.unwrap();
+        writer
+            .branch_namespace("ns_loc", "child_loc")
+            .await
+            .unwrap();
+
+        // Advance ns_loc to snap_active, retiring snap_branch (old_ts), snap_fresh_ret (now), snap_expired (old_ts).
+        let (mut m, etag) = writer.manifest_store().load("ns_loc").await.unwrap();
+        m.generation += 1;
+        m.active_index = Some(snap_active.clone());
+        m.retained_indexes = vec![
+            RetainedIndex {
+                prefix: snap_branch.prefix.clone(),
+                retired_at_ms: old_ts,
+            },
+            RetainedIndex {
+                prefix: snap_fresh_ret.prefix.clone(),
+                retired_at_ms: now,
+            },
+            RetainedIndex {
+                prefix: snap_expired.prefix.clone(),
+                retired_at_ms: old_ts,
+            },
+        ];
+        writer.manifest_store().commit_cas(&m, &etag).await.unwrap();
+
+        // Sweep 1 (TTL = 5s): ONLY snap_expired is deleted; active, fresh retained, and branch-pinned survive!
+        let r1 = gc_sweep(
+            &store,
+            GcConfig {
+                retention_ttl: Duration::from_secs(5),
+                max_cas_retries: 16,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.deleted_index_objects, 3);
+        assert_eq!(r1.deleted_locator_map_objects, 1);
+
+        assert!(matches!(
+            store
+                .get(&index_file_key(&snap_expired.prefix, "doc_locator_map.bin"))
+                .await,
+            Err(FloeError::NotFound { .. })
+        ));
+        assert!(store
+            .get(&index_file_key(&snap_active.prefix, "doc_locator_map.bin"))
+            .await
+            .is_ok());
+        assert!(store
+            .get(&index_file_key(
+                &snap_fresh_ret.prefix,
+                "doc_locator_map.bin"
+            ))
+            .await
+            .is_ok());
+        assert!(store
+            .get(&index_file_key(&snap_branch.prefix, "doc_locator_map.bin"))
+            .await
+            .is_ok());
+
+        // Delete branch and sweep with TTL = 0 -> snap_fresh_ret and snap_branch reclaimed; snap_active stays!
+        writer.delete_branch("child_loc").await.unwrap();
+        let r2 = gc_sweep(
+            &store,
+            GcConfig {
+                retention_ttl: Duration::ZERO,
+                max_cas_retries: 16,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.deleted_index_objects, 6);
+        assert_eq!(r2.deleted_locator_map_objects, 2);
+        assert!(store
+            .get(&index_file_key(&snap_active.prefix, "doc_locator_map.bin"))
+            .await
+            .is_ok());
+        assert_eq!(store.immutability_violations(), 0);
+    }
 }

@@ -67,7 +67,7 @@ impl Default for Step6BenchConfig {
             top_k: 10,
             n_probe: 16,
             synthetic_rtt_ms: 40,
-            chunk_size: 128 * 1024,
+            chunk_size: 256 * 1024,
             write_writers: 64,
             write_total_ops: 10_000,
             monthly_queries: 10_000_000,

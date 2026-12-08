@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -11,14 +11,16 @@ use floe_core::{
     FusionStrategy, IndexPointer, Manifest, NamespaceSchema, QueryExecutionStats, QueryHit,
     QueryRequest, QueryResponse, Result, TextQuery, WalFileMeta, WalOp, WalSegment, WalSeq,
 };
-use floe_filter::{dynamic_n_probe, FilterIndexReader};
+use floe_filter::FilterIndexReader;
+use floe_index_fts::reader::{FtsCandidateLoc, FtsLocatorResult};
 use floe_index_fts::{
     extract_field_tokens, query_term_counts, score_bm25_document, Bm25CorpusStats, Bm25Dict,
     Bm25IndexReader,
 };
+use floe_index_vec::reader::{VectorCandidateLoc, VectorLocatorResult};
 use floe_index_vec::{
     BqScoringMode, CentroidsFile, CentroidsSlice, ClusterBlockSlice, IvfIndexReader,
-    VectorSearchResult, DEFAULT_BQ_OVERSAMPLE_FACTOR,
+    LoadedVectorWave1, VectorSearchResult, DEFAULT_BQ_OVERSAMPLE_FACTOR,
 };
 use floe_storage::ObjectStore;
 use floe_wal::{
@@ -33,6 +35,9 @@ use crate::filter::eval_filter;
 const MAX_CONCURRENT_RANGE_READS: usize = 64;
 const DEFAULT_N_PROBE: usize = 16;
 const DEFAULT_EVENTUAL_MANIFEST_TTL: Duration = Duration::from_secs(30);
+
+pub const DEFAULT_RRF_VECTOR_WEIGHT: f32 = 0.75;
+pub const DEFAULT_RRF_BM25_WEIGHT: f32 = 0.25;
 
 #[async_trait]
 pub trait QueryEngine: Send + Sync + 'static {
@@ -55,6 +60,7 @@ pub struct FloeQueryEngine<S: ObjectStore> {
     fts_reader: Bm25IndexReader<S>,
     filter_reader: FilterIndexReader<S>,
     fusion_strategy: FusionStrategy,
+    rrf_weights: Option<(f32, f32)>,
     bq_oversample_factor: Option<usize>,
     default_n_probe: Option<usize>,
     eventual_manifest_cache: Arc<RwLock<HashMap<String, (Manifest, Instant)>>>,
@@ -73,6 +79,7 @@ impl<S: ObjectStore> Clone for FloeQueryEngine<S> {
             fts_reader: self.fts_reader.clone(),
             filter_reader: self.filter_reader.clone(),
             fusion_strategy: self.fusion_strategy,
+            rrf_weights: self.rrf_weights,
             bq_oversample_factor: self.bq_oversample_factor,
             default_n_probe: self.default_n_probe,
             eventual_manifest_cache: Arc::clone(&self.eventual_manifest_cache),
@@ -87,6 +94,7 @@ impl<S: ObjectStore> std::fmt::Debug for FloeQueryEngine<S> {
             .field("has_cache", &self.cache.is_some())
             .field("wal_writer", &self.wal_writer)
             .field("fusion_strategy", &self.fusion_strategy)
+            .field("rrf_weights", &self.rrf_weights)
             .field("default_n_probe", &self.default_n_probe)
             .field("eventual_manifest_ttl", &self.eventual_manifest_ttl)
             .finish()
@@ -100,6 +108,28 @@ struct WalTailState {
     wal_bytes_read: u64,
     cache_tier_hits: CacheTierHits,
     hit_obj_store: bool,
+}
+
+enum FilteredVectorPrep<S: ObjectStore> {
+    LegacyNoAttrs {
+        wave1: LoadedVectorWave1,
+        base_n_probe: usize,
+    },
+    Empty {
+        obj_store_rtts: u64,
+        bytes_read: u64,
+        cache_tier_hits: CacheTierHits,
+    },
+    Planned {
+        wave1: LoadedVectorWave1,
+        summary_rtts: u64,
+        filter_eval_rtts: u64,
+        total_bytes_read: u64,
+        filter_cache_hits: CacheTierHits,
+        combined_mask: ClusterFilterMask,
+        eval_cursor: usize,
+        vec_reader_eff: IvfIndexReader<S>,
+    },
 }
 
 impl<S: ObjectStore> FloeQueryEngine<S> {
@@ -128,6 +158,7 @@ impl<S: ObjectStore> FloeQueryEngine<S> {
             fts_reader,
             filter_reader,
             fusion_strategy: FusionStrategy::default(),
+            rrf_weights: None,
             bq_oversample_factor: None,
             default_n_probe: None,
             eventual_manifest_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -154,7 +185,10 @@ impl<S: ObjectStore> FloeQueryEngine<S> {
         let manifest_store = wal_writer.manifest_store().clone();
         let wal_reader = WalReader::new(Arc::clone(&store));
         let vec_reader = IvfIndexReader::with_cache(Arc::clone(&store), Arc::clone(&cache));
-        let fts_reader = Bm25IndexReader::with_cache(Arc::clone(&store), Arc::clone(&cache));
+        let mut fts_reader = Bm25IndexReader::with_cache(Arc::clone(&store), Arc::clone(&cache));
+        if let Some(pc) = vec_reader.parsed_cache() {
+            fts_reader = fts_reader.with_shared_parsed_cache(Arc::clone(pc));
+        }
         let filter_reader = FilterIndexReader::with_cache(Arc::clone(&store), Arc::clone(&cache));
         Self {
             store,
@@ -166,6 +200,7 @@ impl<S: ObjectStore> FloeQueryEngine<S> {
             fts_reader,
             filter_reader,
             fusion_strategy: FusionStrategy::default(),
+            rrf_weights: None,
             bq_oversample_factor: None,
             default_n_probe: None,
             eventual_manifest_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -180,6 +215,30 @@ impl<S: ObjectStore> FloeQueryEngine<S> {
 
     pub fn fusion_strategy(&self) -> FusionStrategy {
         self.fusion_strategy
+    }
+
+    pub fn with_rrf_weights(mut self, vector_weight: f32, bm25_weight: f32) -> Self {
+        let vw = if vector_weight.is_finite() && vector_weight >= 0.0 {
+            vector_weight
+        } else {
+            0.0
+        };
+        let bw = if bm25_weight.is_finite() && bm25_weight >= 0.0 {
+            bm25_weight
+        } else {
+            0.0
+        };
+        self.rrf_weights = Some((vw, bw));
+        self
+    }
+
+    pub fn with_unweighted_rrf(mut self) -> Self {
+        self.rrf_weights = None;
+        self
+    }
+
+    pub fn rrf_weights(&self) -> Option<(f32, f32)> {
+        self.rrf_weights
     }
 
     pub fn with_default_n_probe(mut self, n_probe: usize) -> Self {
@@ -508,27 +567,14 @@ impl<S: ObjectStore> FloeQueryEngine<S> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn search_indexed_vector_filtered(
+    async fn prepare_filtered_vector_search(
         &self,
         ptr: &IndexPointer,
         qvec: &[f32],
         expr: &FilterExpr,
         req_n_probe: Option<usize>,
         oversampled_top_k: usize,
-        need_attrs: bool,
-        include_vectors: bool,
-    ) -> Result<VectorSearchResult> {
-        if oversampled_top_k == 0 || ptr.cluster_count == 0 || ptr.doc_count == 0 {
-            return Ok(VectorSearchResult {
-                hits: Vec::new(),
-                clusters_probed: 0,
-                obj_store_rtts: 0,
-                bytes_read: 0,
-                cache_tier_hits: CacheTierHits::default(),
-            });
-        }
-
+    ) -> Result<FilteredVectorPrep<S>> {
         let (wave1_res, summary_res) = tokio::join!(
             self.vec_reader.load_wave1(ptr),
             self.filter_reader.load_summary(ptr)
@@ -539,21 +585,10 @@ impl<S: ObjectStore> FloeQueryEngine<S> {
         let summary_load = match summary_res {
             Ok(s) => s,
             Err(FloeError::NotFound { .. }) => {
-                // Backward compatibility fallback for legacy indexes without attrs.bin.
-                let fallback_k = oversampled_top_k.saturating_mul(16).max(256);
-                return self
-                    .vec_reader
-                    .search_vector_from_wave1(
-                        ptr,
-                        &wave1,
-                        qvec,
-                        fallback_k,
-                        base_n_probe,
-                        None,
-                        true,
-                        include_vectors,
-                    )
-                    .await;
+                return Ok(FilteredVectorPrep::LegacyNoAttrs {
+                    wave1,
+                    base_n_probe,
+                });
             }
             Err(e) => return Err(e),
         };
@@ -567,9 +602,7 @@ impl<S: ObjectStore> FloeQueryEngine<S> {
         if pruned_clusters.is_empty() {
             let mut combined_hits = wave1.cache_tier_hits.clone();
             merge_cache_hits(&mut combined_hits, &filter_cache_hits);
-            return Ok(VectorSearchResult {
-                hits: Vec::new(),
-                clusters_probed: 0,
+            return Ok(FilteredVectorPrep::Empty {
                 obj_store_rtts: wave1.obj_store_rtts.max(summary_load.obj_store_rtts),
                 bytes_read: wave1.bytes_read + total_bytes_read,
                 cache_tier_hits: combined_hits,
@@ -585,104 +618,35 @@ impl<S: ObjectStore> FloeQueryEngine<S> {
         if ranked_candidates.is_empty() {
             let mut combined_hits = wave1.cache_tier_hits.clone();
             merge_cache_hits(&mut combined_hits, &filter_cache_hits);
-            return Ok(VectorSearchResult {
-                hits: Vec::new(),
-                clusters_probed: 0,
+            return Ok(FilteredVectorPrep::Empty {
                 obj_store_rtts: wave1.obj_store_rtts.max(summary_load.obj_store_rtts),
                 bytes_read: wave1.bytes_read + total_bytes_read,
                 cache_tier_hits: combined_hits,
             });
         }
 
-        let max_eval_cap = if ranked_candidates.len() <= 128 {
-            ranked_candidates.len()
-        } else {
-            (base_n_probe.saturating_mul(16))
-                .max(64)
-                .min(ranked_candidates.len())
-        };
-        let desired_docs = if req_n_probe.is_none() {
-            oversampled_top_k.saturating_mul(4).max(32)
-        } else {
-            oversampled_top_k.saturating_mul(2).max(16)
-        };
-
-        let mut target_eval = if req_n_probe.is_none() {
-            dynamic_n_probe(
-                base_n_probe,
-                ptr.cluster_count,
-                ranked_candidates.len(),
-                0,
-                0,
-                oversampled_top_k,
-            )
-            .max(base_n_probe.min(ranked_candidates.len()))
-            .min(max_eval_cap)
-        } else {
-            base_n_probe.min(max_eval_cap)
-        };
-
-        let mut eval_cursor = 0usize;
-        let mut filter_eval_rtts = 0u64;
-        let mut combined_mask = ClusterFilterMask::default();
-        let mut matched_docs = 0usize;
-
-        while eval_cursor < max_eval_cap {
-            let batch_end = target_eval.min(max_eval_cap);
-            if batch_end <= eval_cursor {
-                break;
-            }
-            let batch_cids: Vec<u32> = ranked_candidates[eval_cursor..batch_end]
-                .iter()
-                .map(|sc| sc.entry.cluster_id)
-                .collect();
-
-            let eval_res = self
-                .filter_reader
-                .eval_clusters(ptr, &summary_load.summary, &batch_cids, expr)
-                .await?;
-            filter_eval_rtts += eval_res.obj_store_rtts;
-            total_bytes_read += eval_res.bytes_read;
-            merge_cache_hits(&mut filter_cache_hits, &eval_res.cache_tier_hits);
-
-            for sc in &ranked_candidates[eval_cursor..batch_end] {
-                let cid = sc.entry.cluster_id;
-                if eval_res.mask.allowed_clusters.contains(cid) {
-                    combined_mask.allowed_clusters.insert(cid);
-                    if let Some(slots) = eval_res.mask.per_cluster_slots.get(&cid) {
-                        matched_docs += slots.len() as usize;
-                        combined_mask.per_cluster_slots.insert(cid, slots.clone());
-                    } else {
-                        matched_docs += sc.entry.doc_count as usize;
-                    }
-                }
-            }
-
-            eval_cursor = batch_end;
-            if matched_docs >= desired_docs || eval_cursor >= max_eval_cap {
-                break;
-            }
-            let next_target = dynamic_n_probe(
-                base_n_probe,
-                ptr.cluster_count,
-                ranked_candidates.len(),
-                matched_docs,
-                eval_cursor,
-                oversampled_top_k,
-            )
-            .min(max_eval_cap);
-            if next_target <= eval_cursor {
-                break;
-            }
-            target_eval = next_target;
-        }
+        let plan = crate::filter::plan_filtered_clusters(
+            &self.filter_reader,
+            ptr,
+            &summary_load.summary,
+            &ranked_candidates,
+            expr,
+            base_n_probe,
+            req_n_probe.is_some(),
+            oversampled_top_k,
+        )
+        .await?;
+        let filter_eval_rtts = plan.filter_eval_rtts;
+        total_bytes_read += plan.bytes_read;
+        merge_cache_hits(&mut filter_cache_hits, &plan.cache_tier_hits);
+        let combined_mask = plan.mask;
+        let eval_cursor = plan.eval_cursor;
+        let matched_docs = plan.matched_docs;
 
         if combined_mask.allowed_clusters.is_empty() {
             let mut combined_hits = wave1.cache_tier_hits.clone();
             merge_cache_hits(&mut combined_hits, &filter_cache_hits);
-            return Ok(VectorSearchResult {
-                hits: Vec::new(),
-                clusters_probed: 0,
+            return Ok(FilteredVectorPrep::Empty {
                 obj_store_rtts: wave1.obj_store_rtts.max(summary_load.obj_store_rtts)
                     + filter_eval_rtts,
                 bytes_read: wave1.bytes_read + total_bytes_read,
@@ -690,10 +654,6 @@ impl<S: ObjectStore> FloeQueryEngine<S> {
             });
         }
 
-        // Cap Stage-2 BQ candidate slots ONLY when the number of surviving clusters exceeds the
-        // < 5% postings.bin cluster budget (~3.5% cluster threshold leaves headroom for cluster
-        // size variance); when all surviving clusters already fit, preserve generous BQ
-        // oversampling (>= 16 by default) so Stage-2 reranking achieves >= 0.95 Recall@10.
         let vec_reader_eff = if ptr.cluster_count >= 128 {
             let surviving_clusters = combined_mask.allowed_clusters.len() as usize;
             let max_safe_clusters = ((ptr.cluster_count as usize) * 35 / 1000).max(1);
@@ -719,28 +679,199 @@ impl<S: ObjectStore> FloeQueryEngine<S> {
             self.vec_reader.clone()
         };
 
-        let mut vec_result = vec_reader_eff
-            .search_vector_from_wave1(
-                ptr,
-                &wave1,
-                qvec,
-                oversampled_top_k,
-                eval_cursor,
-                Some(&combined_mask),
-                need_attrs,
-                include_vectors,
-            )
-            .await?;
+        Ok(FilteredVectorPrep::Planned {
+            wave1,
+            summary_rtts: summary_load.obj_store_rtts,
+            filter_eval_rtts,
+            total_bytes_read,
+            filter_cache_hits,
+            combined_mask,
+            eval_cursor,
+            vec_reader_eff,
+        })
+    }
 
-        let wave2_postings_rtts = vec_result
-            .obj_store_rtts
-            .saturating_sub(wave1.obj_store_rtts);
-        vec_result.obj_store_rtts = wave1.obj_store_rtts.max(summary_load.obj_store_rtts)
-            + filter_eval_rtts
-            + wave2_postings_rtts;
-        vec_result.bytes_read += total_bytes_read;
-        merge_cache_hits(&mut vec_result.cache_tier_hits, &filter_cache_hits);
-        Ok(vec_result)
+    #[allow(clippy::too_many_arguments)]
+    async fn search_indexed_vector_filtered(
+        &self,
+        ptr: &IndexPointer,
+        qvec: &[f32],
+        expr: &FilterExpr,
+        req_n_probe: Option<usize>,
+        oversampled_top_k: usize,
+        need_attrs: bool,
+        include_vectors: bool,
+    ) -> Result<VectorSearchResult> {
+        if oversampled_top_k == 0 || ptr.cluster_count == 0 || ptr.doc_count == 0 {
+            return Ok(VectorSearchResult {
+                hits: Vec::new(),
+                clusters_probed: 0,
+                obj_store_rtts: 0,
+                bytes_read: 0,
+                cache_tier_hits: CacheTierHits::default(),
+            });
+        }
+
+        match self
+            .prepare_filtered_vector_search(ptr, qvec, expr, req_n_probe, oversampled_top_k)
+            .await?
+        {
+            FilteredVectorPrep::LegacyNoAttrs {
+                wave1,
+                base_n_probe,
+            } => {
+                let fallback_k = oversampled_top_k.saturating_mul(16).max(256);
+                self.vec_reader
+                    .search_vector_from_wave1(
+                        ptr,
+                        &wave1,
+                        qvec,
+                        fallback_k,
+                        base_n_probe,
+                        None,
+                        true,
+                        include_vectors,
+                    )
+                    .await
+            }
+            FilteredVectorPrep::Empty {
+                obj_store_rtts,
+                bytes_read,
+                cache_tier_hits,
+            } => Ok(VectorSearchResult {
+                hits: Vec::new(),
+                clusters_probed: 0,
+                obj_store_rtts,
+                bytes_read,
+                cache_tier_hits,
+            }),
+            FilteredVectorPrep::Planned {
+                wave1,
+                summary_rtts,
+                filter_eval_rtts,
+                total_bytes_read,
+                filter_cache_hits,
+                combined_mask,
+                eval_cursor,
+                vec_reader_eff,
+            } => {
+                let mut vec_result = vec_reader_eff
+                    .search_vector_from_wave1(
+                        ptr,
+                        &wave1,
+                        qvec,
+                        oversampled_top_k,
+                        eval_cursor,
+                        Some(&combined_mask),
+                        need_attrs,
+                        include_vectors,
+                    )
+                    .await?;
+
+                let wave2_postings_rtts = vec_result
+                    .obj_store_rtts
+                    .saturating_sub(wave1.obj_store_rtts);
+                vec_result.obj_store_rtts =
+                    wave1.obj_store_rtts.max(summary_rtts) + filter_eval_rtts + wave2_postings_rtts;
+                vec_result.bytes_read += total_bytes_read;
+                merge_cache_hits(&mut vec_result.cache_tier_hits, &filter_cache_hits);
+                Ok(vec_result)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn search_indexed_vector_filtered_locators(
+        &self,
+        ptr: &IndexPointer,
+        qvec: &[f32],
+        expr: &FilterExpr,
+        req_n_probe: Option<usize>,
+        oversampled_top_k: usize,
+        stage1_candidate_cap: Option<usize>,
+    ) -> Result<(VectorLocatorResult, bool)> {
+        if oversampled_top_k == 0 || ptr.cluster_count == 0 || ptr.doc_count == 0 {
+            return Ok((
+                VectorLocatorResult {
+                    hits: Vec::new(),
+                    clusters_probed: 0,
+                    obj_store_rtts: 0,
+                    bytes_read: 0,
+                    cache_tier_hits: CacheTierHits::default(),
+                },
+                false,
+            ));
+        }
+
+        match self
+            .prepare_filtered_vector_search(ptr, qvec, expr, req_n_probe, oversampled_top_k)
+            .await?
+        {
+            FilteredVectorPrep::LegacyNoAttrs {
+                wave1,
+                base_n_probe,
+            } => {
+                let fallback_k = oversampled_top_k.saturating_mul(16).max(256);
+                let res = self
+                    .vec_reader
+                    .search_vector_locators_from_wave1(
+                        ptr,
+                        &wave1,
+                        qvec,
+                        fallback_k,
+                        base_n_probe,
+                        None,
+                        stage1_candidate_cap,
+                    )
+                    .await?;
+                Ok((res, true))
+            }
+            FilteredVectorPrep::Empty {
+                obj_store_rtts,
+                bytes_read,
+                cache_tier_hits,
+            } => Ok((
+                VectorLocatorResult {
+                    hits: Vec::new(),
+                    clusters_probed: 0,
+                    obj_store_rtts,
+                    bytes_read,
+                    cache_tier_hits,
+                },
+                false,
+            )),
+            FilteredVectorPrep::Planned {
+                wave1,
+                summary_rtts,
+                filter_eval_rtts,
+                total_bytes_read,
+                filter_cache_hits,
+                combined_mask,
+                eval_cursor,
+                vec_reader_eff,
+            } => {
+                let mut vec_result = vec_reader_eff
+                    .search_vector_locators_from_wave1(
+                        ptr,
+                        &wave1,
+                        qvec,
+                        oversampled_top_k,
+                        eval_cursor,
+                        Some(&combined_mask),
+                        stage1_candidate_cap,
+                    )
+                    .await?;
+
+                let wave2_postings_rtts = vec_result
+                    .obj_store_rtts
+                    .saturating_sub(wave1.obj_store_rtts);
+                vec_result.obj_store_rtts =
+                    wave1.obj_store_rtts.max(summary_rtts) + filter_eval_rtts + wave2_postings_rtts;
+                vec_result.bytes_read += total_bytes_read;
+                merge_cache_hits(&mut vec_result.cache_tier_hits, &filter_cache_hits);
+                Ok((vec_result, false))
+            }
+        }
     }
 
     async fn scan_indexed_clusters_for_filter_legacy(
@@ -1273,10 +1404,87 @@ fn score_wal_docs_bm25(
 
 type PayloadEntry = (Option<BTreeMap<String, AttrValue>>, Option<Vec<f32>>);
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum HybridDocKey {
+    Indexed { cluster_id: u32, local_slot: u32 },
+    Wal(DocId),
+}
+
+fn fuse_hybrid_keys(
+    vec_ranked: &[(HybridDocKey, f32)],
+    fts_ranked: &[(HybridDocKey, f32)],
+    strategy: FusionStrategy,
+    rrf_weights: Option<(f32, f32)>,
+) -> Vec<(HybridDocKey, f32)> {
+    let mut fused_scores: HashMap<HybridDocKey, f32> =
+        HashMap::with_capacity(vec_ranked.len() + fts_ranked.len());
+
+    match strategy {
+        FusionStrategy::Rrf { k } => {
+            let (vec_w, bm25_w) = rrf_weights.unwrap_or((1.0, 1.0));
+            for (rank0, (key, _)) in vec_ranked.iter().enumerate() {
+                let contrib = vec_w / (k + (rank0 as f32) + 1.0);
+                *fused_scores.entry(key.clone()).or_insert(0.0) += contrib;
+            }
+            for (rank0, (key, _)) in fts_ranked.iter().enumerate() {
+                let contrib = bm25_w / (k + (rank0 as f32) + 1.0);
+                *fused_scores.entry(key.clone()).or_insert(0.0) += contrib;
+            }
+        }
+        FusionStrategy::Weighted {
+            vector_weight,
+            text_weight,
+        } => {
+            let vec_norm = min_max_normalize_keys(vec_ranked);
+            let fts_norm = min_max_normalize_keys(fts_ranked);
+            for (key, _) in vec_ranked {
+                let n = vec_norm.get(key).copied().unwrap_or(0.0);
+                *fused_scores.entry(key.clone()).or_insert(0.0) += vector_weight * n;
+            }
+            for (key, _) in fts_ranked {
+                let n = fts_norm.get(key).copied().unwrap_or(0.0);
+                *fused_scores.entry(key.clone()).or_insert(0.0) += text_weight * n;
+            }
+        }
+    }
+
+    let mut out: Vec<(HybridDocKey, f32)> = fused_scores.into_iter().collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
+fn min_max_normalize_keys(hits: &[(HybridDocKey, f32)]) -> HashMap<HybridDocKey, f32> {
+    if hits.is_empty() {
+        return HashMap::new();
+    }
+    let mut min_s = f32::INFINITY;
+    let mut max_s = f32::NEG_INFINITY;
+    for (_, s) in hits {
+        if *s < min_s {
+            min_s = *s;
+        }
+        if *s > max_s {
+            max_s = *s;
+        }
+    }
+    let span = max_s - min_s;
+    let mut out = HashMap::with_capacity(hits.len());
+    for (key, s) in hits {
+        let norm = if span <= 1e-12 {
+            1.0
+        } else {
+            (*s - min_s) / span
+        };
+        out.insert(key.clone(), norm);
+    }
+    out
+}
+
 fn fuse_ranked_lists(
     vec_hits: Vec<QueryHit>,
     fts_hits: Vec<QueryHit>,
     strategy: FusionStrategy,
+    rrf_weights: Option<(f32, f32)>,
     top_k: usize,
 ) -> Vec<QueryHit> {
     if top_k == 0 {
@@ -1302,14 +1510,15 @@ fn fuse_ranked_lists(
 
     match strategy {
         FusionStrategy::Rrf { k } => {
+            let (vec_w, bm25_w) = rrf_weights.unwrap_or((1.0, 1.0));
             for (rank0, h) in vec_hits.iter().enumerate() {
                 record_payload(h);
-                let contrib = 1.0f32 / (k + (rank0 as f32) + 1.0);
+                let contrib = vec_w / (k + (rank0 as f32) + 1.0);
                 *fused_scores.entry(h.id.clone()).or_insert(0.0) += contrib;
             }
             for (rank0, h) in fts_hits.iter().enumerate() {
                 record_payload(h);
-                let contrib = 1.0f32 / (k + (rank0 as f32) + 1.0);
+                let contrib = bm25_w / (k + (rank0 as f32) + 1.0);
                 *fused_scores.entry(h.id.clone()).or_insert(0.0) += contrib;
             }
         }
@@ -1471,12 +1680,14 @@ impl<S: ObjectStore> QueryEngine for FloeQueryEngine<S> {
                 let max_live_docs = max_index_docs.saturating_add(unindexed_wal_ops);
                 let effective_top_k = req.top_k.min(max_live_docs);
                 let vec_branch_k = effective_top_k
-                    .saturating_mul(4)
-                    .max(64)
-                    .min(max_live_docs.max(64));
+                    .saturating_mul(2)
+                    .max(20)
+                    .min(max_live_docs.max(20));
                 let vec_oversample = vec_branch_k
                     .saturating_add(unindexed_wal_ops.min(1000))
                     .min(max_index_docs);
+                let stage1_candidate_cap =
+                    Some(effective_top_k.saturating_mul(12).max(vec_oversample));
                 let fts_oversample = if req.filter.is_some() {
                     effective_top_k
                         .saturating_mul(16)
@@ -1492,50 +1703,48 @@ impl<S: ObjectStore> QueryEngine for FloeQueryEngine<S> {
                     async {
                         match req.filter.as_ref() {
                             Some(expr) => {
-                                self.search_indexed_vector_filtered(
+                                self.search_indexed_vector_filtered_locators(
                                     ptr,
                                     qvec,
                                     expr,
                                     req.n_probe,
                                     vec_oversample,
-                                    need_attrs,
-                                    req.include_vectors,
+                                    stage1_candidate_cap,
                                 )
                                 .await
                             }
                             None => {
                                 let n_probe = self.resolve_n_probe(req.n_probe, ptr.cluster_count);
-                                self.vec_reader
-                                    .search_vector_with_options(
+                                let res = self
+                                    .vec_reader
+                                    .search_vector_locators_with_options(
                                         ptr,
                                         qvec,
                                         vec_oversample,
                                         n_probe,
                                         None,
-                                        need_attrs,
-                                        req.include_vectors,
+                                        stage1_candidate_cap,
                                     )
-                                    .await
+                                    .await?;
+                                Ok((res, false))
                             }
                         }
                     },
                     async {
                         match self
                             .fts_reader
-                            .search_bm25_with_dict(
+                            .search_bm25_locators_arc(
                                 ptr,
                                 &tq.field,
                                 &tq.query,
                                 boost,
                                 fts_oversample,
-                                need_attrs,
-                                req.include_vectors,
                             )
                             .await
                         {
                             Ok((r, d)) => Ok((r, d)),
                             Err(FloeError::NotFound { .. }) => Ok((
-                                floe_index_fts::FtsSearchResult {
+                                FtsLocatorResult {
                                     hits: Vec::new(),
                                     obj_store_rtts: 0,
                                     bytes_read: 0,
@@ -1551,7 +1760,7 @@ impl<S: ObjectStore> QueryEngine for FloeQueryEngine<S> {
                     self.fetch_wal_tail(wal_metas)
                 );
 
-                let vec_result = vec_res?;
+                let (vec_result, vec_used_legacy_no_attrs) = vec_res?;
                 let (fts_result, dict_opt) = fts_res?;
                 let wal_state = wal_res?;
 
@@ -1566,105 +1775,499 @@ impl<S: ObjectStore> QueryEngine for FloeQueryEngine<S> {
                 merge_cache_hits(&mut cache_tier_hits, &fts_result.cache_tier_hits);
                 merge_cache_hits(&mut cache_tier_hits, &wal_state.cache_tier_hits);
 
-                // Build merged vector ranked list (index + WAL tail).
-                let mut vec_hits = Vec::with_capacity(vec_result.hits.len());
-                for hit in vec_result.hits {
-                    if let Some(&wal_seq) = wal_state.wal_latest_seq.get(&hit.doc_id) {
-                        if wal_seq > hit.wal_seq {
-                            continue;
+                let mut all_vec_by_loc: HashMap<(u32, u32), &VectorCandidateLoc> =
+                    HashMap::with_capacity(vec_result.hits.len());
+                for loc in &vec_result.hits {
+                    all_vec_by_loc.insert((loc.cluster_id, loc.local_slot), loc);
+                }
+
+                let mut fts_by_loc: HashMap<(u32, u32), FtsCandidateLoc> =
+                    HashMap::with_capacity(fts_result.hits.len());
+                for &loc in &fts_result.hits {
+                    fts_by_loc.insert((loc.cluster_id, loc.local_slot), loc);
+                }
+
+                let hits = if wal_state.wal_latest_seq.is_empty() && req.filter.is_none() {
+                    // Fast path: 0 WAL shadows and 0 filters -> fuse purely on (cluster_id, local_slot)
+                    // BEFORE fetching any .pst payloads for BM25 hits, then materialize strictly
+                    // for winning top_k docs!
+                    let vec_ranked: Vec<(HybridDocKey, f32)> = vec_result
+                        .hits
+                        .iter()
+                        .take(vec_branch_k)
+                        .map(|h| {
+                            (
+                                HybridDocKey::Indexed {
+                                    cluster_id: h.cluster_id,
+                                    local_slot: h.local_slot,
+                                },
+                                h.score,
+                            )
+                        })
+                        .collect();
+
+                    let fts_ranked: Vec<(HybridDocKey, f32)> = fts_result
+                        .hits
+                        .iter()
+                        .take(vec_branch_k)
+                        .map(|h| {
+                            (
+                                HybridDocKey::Indexed {
+                                    cluster_id: h.cluster_id,
+                                    local_slot: h.local_slot,
+                                },
+                                h.score,
+                            )
+                        })
+                        .collect();
+
+                    let mut fused = fuse_hybrid_keys(
+                        &vec_ranked,
+                        &fts_ranked,
+                        self.fusion_strategy,
+                        self.rrf_weights,
+                    );
+                    if fused.len() > req.top_k {
+                        let cutoff = fused[req.top_k - 1].1;
+                        let keep_len = fused
+                            .iter()
+                            .take_while(|(_, s)| s.total_cmp(&cutoff) != std::cmp::Ordering::Less)
+                            .count();
+                        fused.truncate(keep_len);
+                    }
+
+                    let mut to_materialize: Vec<FtsCandidateLoc> = Vec::new();
+                    for (key, fused_score) in &fused {
+                        if let HybridDocKey::Indexed {
+                            cluster_id,
+                            local_slot,
+                        } = *key
+                        {
+                            let vec_opt = all_vec_by_loc.get(&(cluster_id, local_slot)).copied();
+                            let need_mat =
+                                vec_opt.is_none() || req.include_attributes || req.include_vectors;
+                            if need_mat {
+                                if let Some(&floc) = fts_by_loc.get(&(cluster_id, local_slot)) {
+                                    to_materialize.push(FtsCandidateLoc {
+                                        score: *fused_score,
+                                        ..floc
+                                    });
+                                } else if let Some(vloc) = vec_opt {
+                                    to_materialize.push(FtsCandidateLoc {
+                                        bm25_internal_id: vloc.internal_id,
+                                        cluster_id: vloc.cluster_id,
+                                        local_slot: vloc.local_slot,
+                                        wal_seq: vloc.wal_seq,
+                                        score: *fused_score,
+                                    });
+                                }
+                            }
                         }
                     }
-                    if !doc_matches_filter(req.filter.as_ref(), hit.attributes.as_ref()) {
-                        continue;
-                    }
-                    vec_hits.push(QueryHit {
-                        id: hit.doc_id,
-                        score: hit.score,
-                        attributes: if req.include_attributes {
-                            hit.attributes
-                        } else {
-                            None
-                        },
-                        vector: if req.include_vectors {
-                            hit.vector
-                        } else {
-                            None
-                        },
-                    });
-                }
-                for doc in wal_state.wal_live_docs.values() {
-                    if !doc_matches_filter(req.filter.as_ref(), Some(&doc.attributes)) {
-                        continue;
-                    }
-                    if doc.vector.len() != manifest.schema.vector_dim {
-                        return Err(FloeError::CorruptData {
-                            key: manifest_key(&req.namespace),
-                            reason: format!(
-                                "document '{}' vector dimension {} does not match schema {}",
-                                doc.id,
-                                doc.vector.len(),
-                                manifest.schema.vector_dim
-                            ),
-                        });
-                    }
-                    let score = score_vector(manifest.schema.metric, qvec, &doc.vector);
-                    vec_hits.push(QueryHit {
-                        id: doc.id.clone(),
-                        score,
-                        attributes: if req.include_attributes {
-                            Some(doc.attributes.clone())
-                        } else {
-                            None
-                        },
-                        vector: if req.include_vectors {
-                            Some(doc.vector.clone())
-                        } else {
-                            None
-                        },
-                    });
-                }
-                vec_hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-                vec_hits.truncate(vec_branch_k);
 
-                // Build merged BM25 ranked list (index + WAL tail).
-                let mut fts_hits = Vec::with_capacity(fts_result.hits.len());
-                for hit in fts_result.hits {
-                    if let Some(&wal_seq) = wal_state.wal_latest_seq.get(&hit.doc_id) {
-                        if wal_seq > hit.wal_seq {
-                            continue;
+                    let mut mat_map: HashMap<(u32, u32), floe_core::ScoredInternalDoc> =
+                        HashMap::with_capacity(to_materialize.len());
+                    if !to_materialize.is_empty() {
+                        let (docs, mat_rtts, mat_bytes, mat_hits) = self
+                            .fts_reader
+                            .materialize_locators(
+                                ptr,
+                                &to_materialize,
+                                req.include_attributes,
+                                req.include_vectors,
+                            )
+                            .await?;
+                        obj_store_rtts += mat_rtts;
+                        bytes_read += mat_bytes;
+                        merge_cache_hits(&mut cache_tier_hits, &mat_hits);
+                        for (loc, doc) in to_materialize.into_iter().zip(docs) {
+                            mat_map.insert((loc.cluster_id, loc.local_slot), doc);
                         }
                     }
-                    if !doc_matches_filter(req.filter.as_ref(), hit.attributes.as_ref()) {
-                        continue;
-                    }
-                    fts_hits.push(QueryHit {
-                        id: hit.doc_id,
-                        score: hit.score,
-                        attributes: if req.include_attributes {
-                            hit.attributes
-                        } else {
-                            None
-                        },
-                        vector: if req.include_vectors {
-                            hit.vector
-                        } else {
-                            None
-                        },
-                    });
-                }
-                let wal_fts_hits = score_wal_docs_bm25(
-                    &wal_state.wal_live_docs,
-                    tq,
-                    req.filter.as_ref(),
-                    dict_opt.as_ref(),
-                    req.include_attributes,
-                    req.include_vectors,
-                )?;
-                fts_hits.extend(wal_fts_hits);
-                fts_hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-                fts_hits.truncate(vec_branch_k);
 
-                let hits = fuse_ranked_lists(vec_hits, fts_hits, self.fusion_strategy, req.top_k);
+                    let mut out = Vec::with_capacity(fused.len());
+                    for (key, fused_score) in fused {
+                        if let HybridDocKey::Indexed {
+                            cluster_id,
+                            local_slot,
+                        } = key
+                        {
+                            if let Some(doc) = mat_map.remove(&(cluster_id, local_slot)) {
+                                out.push(QueryHit {
+                                    id: doc.doc_id,
+                                    score: fused_score,
+                                    attributes: if req.include_attributes {
+                                        doc.attributes
+                                    } else {
+                                        None
+                                    },
+                                    vector: if req.include_vectors {
+                                        doc.vector
+                                    } else {
+                                        None
+                                    },
+                                });
+                            } else if let Some(vloc) = all_vec_by_loc.get(&(cluster_id, local_slot))
+                            {
+                                out.push(QueryHit {
+                                    id: vloc.doc_id.clone(),
+                                    score: fused_score,
+                                    attributes: None,
+                                    vector: None,
+                                });
+                            }
+                        }
+                    }
+                    out.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+                    out.truncate(req.top_k);
+                    out
+                } else {
+                    // Strong WAL-shadow / Filtered path: pre-verify any unverified BM25 locators
+                    // (and unfiltered legacy vector locators) before RRF rank assignment so
+                    // WAL-deleted/updated or filter-rejected docs never steal ranks and flip winners.
+                    let mut to_pre_mat: Vec<FtsCandidateLoc> = Vec::new();
+                    let mut seen_pre_mat: HashSet<(u32, u32)> = HashSet::new();
+
+                    if vec_used_legacy_no_attrs {
+                        for loc in &vec_result.hits {
+                            if let Some(&wal_seq) = wal_state.wal_latest_seq.get(&loc.doc_id) {
+                                if wal_seq > loc.wal_seq {
+                                    continue;
+                                }
+                            }
+                            if seen_pre_mat.insert((loc.cluster_id, loc.local_slot)) {
+                                to_pre_mat.push(FtsCandidateLoc {
+                                    bm25_internal_id: loc.internal_id,
+                                    cluster_id: loc.cluster_id,
+                                    local_slot: loc.local_slot,
+                                    wal_seq: loc.wal_seq,
+                                    score: loc.score,
+                                });
+                            }
+                        }
+                    }
+
+                    for &loc in &fts_result.hits {
+                        if let Some(vloc) = all_vec_by_loc.get(&(loc.cluster_id, loc.local_slot)) {
+                            if let Some(&wal_seq) = wal_state.wal_latest_seq.get(&vloc.doc_id) {
+                                if wal_seq > vloc.wal_seq {
+                                    continue;
+                                }
+                            }
+                            if !vec_used_legacy_no_attrs {
+                                continue;
+                            }
+                        }
+                        if seen_pre_mat.insert((loc.cluster_id, loc.local_slot)) {
+                            to_pre_mat.push(loc);
+                        }
+                    }
+
+                    let mut pre_mat_map: HashMap<(u32, u32), floe_core::ScoredInternalDoc> =
+                        HashMap::with_capacity(to_pre_mat.len());
+                    if !to_pre_mat.is_empty() {
+                        let (docs, mat_rtts, mat_bytes, mat_hits) = self
+                            .fts_reader
+                            .materialize_locators(ptr, &to_pre_mat, need_attrs, req.include_vectors)
+                            .await?;
+                        obj_store_rtts += mat_rtts;
+                        bytes_read += mat_bytes;
+                        merge_cache_hits(&mut cache_tier_hits, &mat_hits);
+                        for (loc, doc) in to_pre_mat.into_iter().zip(docs) {
+                            pre_mat_map.insert((loc.cluster_id, loc.local_slot), doc);
+                        }
+                    }
+
+                    let mut vec_candidates: Vec<(HybridDocKey, f32)> =
+                        Vec::with_capacity(vec_result.hits.len() + wal_state.wal_live_docs.len());
+                    for loc in &vec_result.hits {
+                        if let Some(&wal_seq) = wal_state.wal_latest_seq.get(&loc.doc_id) {
+                            if wal_seq > loc.wal_seq {
+                                continue;
+                            }
+                        }
+                        if vec_used_legacy_no_attrs {
+                            let Some(doc) = pre_mat_map.get(&(loc.cluster_id, loc.local_slot))
+                            else {
+                                continue;
+                            };
+                            if let Some(&wal_seq) = wal_state.wal_latest_seq.get(&doc.doc_id) {
+                                if wal_seq > doc.wal_seq {
+                                    continue;
+                                }
+                            }
+                            if !doc_matches_filter(req.filter.as_ref(), doc.attributes.as_ref()) {
+                                continue;
+                            }
+                        }
+                        vec_candidates.push((
+                            HybridDocKey::Indexed {
+                                cluster_id: loc.cluster_id,
+                                local_slot: loc.local_slot,
+                            },
+                            loc.score,
+                        ));
+                    }
+                    for doc in wal_state.wal_live_docs.values() {
+                        if !doc_matches_filter(req.filter.as_ref(), Some(&doc.attributes)) {
+                            continue;
+                        }
+                        if doc.vector.len() != manifest.schema.vector_dim {
+                            return Err(FloeError::CorruptData {
+                                key: manifest_key(&req.namespace),
+                                reason: format!(
+                                    "document '{}' vector dimension {} does not match schema {}",
+                                    doc.id,
+                                    doc.vector.len(),
+                                    manifest.schema.vector_dim
+                                ),
+                            });
+                        }
+                        let score = score_vector(manifest.schema.metric, qvec, &doc.vector);
+                        vec_candidates.push((HybridDocKey::Wal(doc.id.clone()), score));
+                    }
+                    vec_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    if req.filter.is_none() {
+                        vec_candidates.truncate(vec_branch_k);
+                    }
+
+                    let mut fts_candidates: Vec<(HybridDocKey, f32)> =
+                        Vec::with_capacity(fts_result.hits.len() + wal_state.wal_live_docs.len());
+                    for loc in &fts_result.hits {
+                        if let Some(vloc) = all_vec_by_loc.get(&(loc.cluster_id, loc.local_slot)) {
+                            if let Some(&wal_seq) = wal_state.wal_latest_seq.get(&vloc.doc_id) {
+                                if wal_seq > vloc.wal_seq {
+                                    continue;
+                                }
+                            }
+                            if vec_used_legacy_no_attrs {
+                                let Some(doc) = pre_mat_map.get(&(loc.cluster_id, loc.local_slot))
+                                else {
+                                    continue;
+                                };
+                                if let Some(&wal_seq) = wal_state.wal_latest_seq.get(&doc.doc_id) {
+                                    if wal_seq > doc.wal_seq {
+                                        continue;
+                                    }
+                                }
+                                if !doc_matches_filter(req.filter.as_ref(), doc.attributes.as_ref())
+                                {
+                                    continue;
+                                }
+                            }
+                        } else if let Some(doc) = pre_mat_map.get(&(loc.cluster_id, loc.local_slot))
+                        {
+                            if let Some(&wal_seq) = wal_state.wal_latest_seq.get(&doc.doc_id) {
+                                if wal_seq > doc.wal_seq {
+                                    continue;
+                                }
+                            }
+                            if !doc_matches_filter(req.filter.as_ref(), doc.attributes.as_ref()) {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                        fts_candidates.push((
+                            HybridDocKey::Indexed {
+                                cluster_id: loc.cluster_id,
+                                local_slot: loc.local_slot,
+                            },
+                            loc.score,
+                        ));
+                    }
+                    let wal_fts_hits = score_wal_docs_bm25(
+                        &wal_state.wal_live_docs,
+                        tq,
+                        req.filter.as_ref(),
+                        dict_opt.as_deref(),
+                        false,
+                        false,
+                    )?;
+                    for wh in wal_fts_hits {
+                        fts_candidates.push((HybridDocKey::Wal(wh.id), wh.score));
+                    }
+                    fts_candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    if req.filter.is_none() {
+                        fts_candidates.truncate(
+                            vec_branch_k
+                                .saturating_add(wal_state.wal_latest_seq.len())
+                                .min(fts_candidates.len()),
+                        );
+                    }
+
+                    let fused = fuse_hybrid_keys(
+                        &vec_candidates,
+                        &fts_candidates,
+                        self.fusion_strategy,
+                        self.rrf_weights,
+                    );
+
+                    let batch_size = req.top_k.clamp(8, fused.len().max(8));
+                    let mut winners: Vec<QueryHit> = Vec::with_capacity(req.top_k.min(fused.len()));
+                    let mut cursor = 0usize;
+                    let mut cutoff_score: Option<f32> = None;
+
+                    while cursor < fused.len() {
+                        if let Some(cut) = cutoff_score {
+                            if fused[cursor].1.total_cmp(&cut) == std::cmp::Ordering::Less {
+                                break;
+                            }
+                        } else if winners.len() >= req.top_k {
+                            cutoff_score = Some(winners[req.top_k - 1].score);
+                            if fused[cursor].1.total_cmp(&winners[req.top_k - 1].score)
+                                == std::cmp::Ordering::Less
+                            {
+                                break;
+                            }
+                        }
+
+                        let end = cursor.saturating_add(batch_size).min(fused.len());
+                        let batch = &fused[cursor..end];
+                        cursor = end;
+
+                        let mut to_materialize: Vec<FtsCandidateLoc> = Vec::new();
+                        for (key, fused_score) in batch {
+                            if let HybridDocKey::Indexed {
+                                cluster_id,
+                                local_slot,
+                            } = *key
+                            {
+                                if pre_mat_map.contains_key(&(cluster_id, local_slot)) {
+                                    continue;
+                                }
+                                let vec_opt =
+                                    all_vec_by_loc.get(&(cluster_id, local_slot)).copied();
+                                let can_skip_mat =
+                                    vec_opt.is_some() && !need_attrs && !req.include_vectors;
+                                if !can_skip_mat {
+                                    if let Some(&floc) = fts_by_loc.get(&(cluster_id, local_slot)) {
+                                        to_materialize.push(FtsCandidateLoc {
+                                            score: *fused_score,
+                                            ..floc
+                                        });
+                                    } else if let Some(vloc) = vec_opt {
+                                        to_materialize.push(FtsCandidateLoc {
+                                            bm25_internal_id: vloc.internal_id,
+                                            cluster_id: vloc.cluster_id,
+                                            local_slot: vloc.local_slot,
+                                            wal_seq: vloc.wal_seq,
+                                            score: *fused_score,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut mat_map: HashMap<(u32, u32), floe_core::ScoredInternalDoc> =
+                            HashMap::with_capacity(to_materialize.len());
+                        if !to_materialize.is_empty() {
+                            let (docs, mat_rtts, mat_bytes, mat_hits) = self
+                                .fts_reader
+                                .materialize_locators(
+                                    ptr,
+                                    &to_materialize,
+                                    need_attrs,
+                                    req.include_vectors,
+                                )
+                                .await?;
+                            obj_store_rtts += mat_rtts;
+                            bytes_read += mat_bytes;
+                            merge_cache_hits(&mut cache_tier_hits, &mat_hits);
+                            for (loc, doc) in to_materialize.into_iter().zip(docs) {
+                                mat_map.insert((loc.cluster_id, loc.local_slot), doc);
+                            }
+                        }
+
+                        for (key, fused_score) in batch {
+                            match key {
+                                HybridDocKey::Wal(doc_id) => {
+                                    if let Some(doc) = wal_state.wal_live_docs.get(doc_id) {
+                                        winners.push(QueryHit {
+                                            id: doc.id.clone(),
+                                            score: *fused_score,
+                                            attributes: if req.include_attributes {
+                                                Some(doc.attributes.clone())
+                                            } else {
+                                                None
+                                            },
+                                            vector: if req.include_vectors {
+                                                Some(doc.vector.clone())
+                                            } else {
+                                                None
+                                            },
+                                        });
+                                    }
+                                }
+                                HybridDocKey::Indexed {
+                                    cluster_id,
+                                    local_slot,
+                                } => {
+                                    if let Some(doc) = pre_mat_map
+                                        .remove(&(*cluster_id, *local_slot))
+                                        .or_else(|| mat_map.remove(&(*cluster_id, *local_slot)))
+                                    {
+                                        if let Some(&wal_seq) =
+                                            wal_state.wal_latest_seq.get(&doc.doc_id)
+                                        {
+                                            if wal_seq > doc.wal_seq {
+                                                continue;
+                                            }
+                                        }
+                                        if !doc_matches_filter(
+                                            req.filter.as_ref(),
+                                            doc.attributes.as_ref(),
+                                        ) {
+                                            continue;
+                                        }
+                                        winners.push(QueryHit {
+                                            id: doc.doc_id,
+                                            score: *fused_score,
+                                            attributes: if req.include_attributes {
+                                                doc.attributes
+                                            } else {
+                                                None
+                                            },
+                                            vector: if req.include_vectors {
+                                                doc.vector
+                                            } else {
+                                                None
+                                            },
+                                        });
+                                    } else if let Some(vloc) =
+                                        all_vec_by_loc.get(&(*cluster_id, *local_slot))
+                                    {
+                                        if let Some(&wal_seq) =
+                                            wal_state.wal_latest_seq.get(&vloc.doc_id)
+                                        {
+                                            if wal_seq > vloc.wal_seq {
+                                                continue;
+                                            }
+                                        }
+                                        winners.push(QueryHit {
+                                            id: vloc.doc_id.clone(),
+                                            score: *fused_score,
+                                            attributes: None,
+                                            vector: None,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+
+                        if winners.len() >= req.top_k && cutoff_score.is_none() {
+                            winners.sort_by(|a, b| {
+                                b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id))
+                            });
+                            cutoff_score = Some(winners[req.top_k - 1].score);
+                        }
+                    }
+
+                    winners
+                        .sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+                    winners.truncate(req.top_k);
+                    winners
+                };
 
                 Ok(QueryResponse {
                     hits,
@@ -1842,7 +2445,7 @@ impl<S: ObjectStore> QueryEngine for FloeQueryEngine<S> {
                     async {
                         match self
                             .fts_reader
-                            .search_bm25_with_dict(
+                            .search_bm25_with_dict_arc(
                                 ptr,
                                 &tq.field,
                                 &tq.query,
@@ -1916,7 +2519,7 @@ impl<S: ObjectStore> QueryEngine for FloeQueryEngine<S> {
                     &wal_state.wal_live_docs,
                     tq,
                     req.filter.as_ref(),
-                    dict_opt.as_ref(),
+                    dict_opt.as_deref(),
                     req.include_attributes,
                     req.include_vectors,
                 )?;
@@ -2060,7 +2663,13 @@ impl<S: ObjectStore> QueryEngine for FloeQueryEngine<S> {
                             b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id))
                         });
 
-                        fuse_ranked_lists(vec_hits, fts_hits, self.fusion_strategy, req.top_k)
+                        fuse_ranked_lists(
+                            vec_hits,
+                            fts_hits,
+                            self.fusion_strategy,
+                            self.rrf_weights,
+                            req.top_k,
+                        )
                     }
                     (None, Some(tq)) => score_wal_docs_bm25(
                         &wal_state.wal_live_docs,
@@ -2155,5 +2764,415 @@ impl<S: ObjectStore> QueryEngine for FloeQueryEngine<S> {
         let manifest = self.wal_writer.branch_namespace(src_ns, dst_ns).await?;
         self.invalidate_manifest_cache(dst_ns);
         Ok(manifest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use floe_core::{AttributeSchema, AttributeType, DistanceMetric};
+    use floe_index_vec::IvfBuildConfig;
+    use floe_indexer::{BackgroundIndexer, Indexer, IndexerConfig};
+    use floe_storage::{InMemoryObjectStore, InstrumentedObjectStore};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn weighted_rrf_builder_and_deferred_payload_fetch() {
+        assert!((DEFAULT_RRF_VECTOR_WEIGHT - 0.75).abs() < 1e-6);
+        assert!((DEFAULT_RRF_BM25_WEIGHT - 0.25).abs() < 1e-6);
+
+        let store = Arc::new(InstrumentedObjectStore::new(InMemoryObjectStore::new()));
+        let base_engine = FloeQueryEngine::new(Arc::clone(&store));
+        assert_eq!(base_engine.rrf_weights(), None);
+
+        let weighted_engine = base_engine
+            .clone()
+            .with_fusion_strategy(FusionStrategy::Rrf { k: 60.0 })
+            .with_rrf_weights(DEFAULT_RRF_VECTOR_WEIGHT, DEFAULT_RRF_BM25_WEIGHT);
+        assert_eq!(weighted_engine.rrf_weights(), Some((0.75, 0.25)));
+        assert_eq!(
+            weighted_engine.clone().with_unweighted_rrf().rrf_weights(),
+            None
+        );
+
+        let mut attrs_schema = BTreeMap::new();
+        attrs_schema.insert(
+            "body".to_string(),
+            AttributeSchema {
+                attr_type: AttributeType::String,
+                filterable: false,
+                fts: true,
+            },
+        );
+        base_engine
+            .create_namespace(
+                "ns_rrf_defer",
+                NamespaceSchema {
+                    vector_dim: 4,
+                    metric: DistanceMetric::Cosine,
+                    attributes: attrs_schema,
+                },
+            )
+            .await
+            .expect("create ns");
+
+        // Create 64 docs across 16 clusters:
+        // doc-00 is strong in vector; doc-31 is strong in BM25; others are noise with "rust" term
+        // so BM25 ranks 20 candidates across many clusters, while top_k = 1 only materializes 1!
+        let mut docs = Vec::with_capacity(64);
+        for i in 0..64 {
+            let mut attrs = BTreeMap::new();
+            let body = if i == 0 {
+                "rust needle exact".to_string()
+            } else if i == 31 {
+                "rust rust rust rust".to_string()
+            } else if i < 20 {
+                format!("rust background {i}")
+            } else {
+                format!("other item {i}")
+            };
+            attrs.insert("body".to_string(), AttrValue::String(body));
+            let v = if i == 0 {
+                vec![1.0, 0.0, 0.0, 0.0]
+            } else if i == 31 {
+                vec![0.0, 1.0, 0.0, 0.0]
+            } else {
+                let angle = (i as f32) * 0.25;
+                vec![angle.sin() * 0.2, angle.cos(), 0.3, (i as f32) * 0.01]
+            };
+            docs.push(Document {
+                id: format!("doc-{i:02}"),
+                vector: v,
+                attributes: attrs,
+            });
+        }
+        base_engine
+            .upsert("ns_rrf_defer", docs)
+            .await
+            .expect("upsert");
+
+        let indexer = BackgroundIndexer::new(
+            Arc::clone(&store),
+            IndexerConfig {
+                ivf: IvfBuildConfig {
+                    cluster_count: Some(16),
+                    max_iters: 10,
+                    seed: 42,
+                },
+                enable_bq: true,
+                ..Default::default()
+            },
+        );
+        indexer
+            .index_namespace("ns_rrf_defer")
+            .await
+            .expect("index")
+            .expect("ptr");
+
+        // Weighted RRF with top_k = 1 (0.75 vec vs 0.25 bm25):
+        // doc-00 is vec rank #0 (0.75/61) + also matches "rust" -> beats doc-31 (bm25 rank #0, 0.25/61)!
+        store.reset_metrics();
+        let resp = weighted_engine
+            .query(QueryRequest {
+                namespace: "ns_rrf_defer".to_string(),
+                vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                text_query: Some(TextQuery {
+                    field: "body".into(),
+                    query: "rust".into(),
+                    boost: Some(1.0),
+                }),
+                filter: None,
+                top_k: 1,
+                n_probe: Some(2),
+                consistency: ConsistencyLevel::Strong,
+                include_attributes: false,
+                include_vectors: false,
+            })
+            .await
+            .expect("weighted query");
+        assert_eq!(resp.hits.len(), 1);
+        assert_eq!(resp.hits[0].id, "doc-00");
+        assert!(resp.hits[0].attributes.is_none());
+        assert!(resp.hits[0].vector.is_none());
+
+        // Compare unweighted RRF vs weighted RRF on a doc where vec rank #0 vs bm25 rank #0 compete:
+        let req_compete = QueryRequest {
+            namespace: "ns_rrf_defer".to_string(),
+            vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            text_query: Some(TextQuery {
+                field: "body".into(),
+                query: "rust".into(),
+                boost: Some(1.0),
+            }),
+            filter: None,
+            top_k: 2,
+            n_probe: Some(2),
+            consistency: ConsistencyLevel::Strong,
+            include_attributes: true,
+            include_vectors: false,
+        };
+        let r_weighted = weighted_engine
+            .query(req_compete.clone())
+            .await
+            .expect("weighted");
+        let r_unweighted = base_engine
+            .clone()
+            .with_fusion_strategy(FusionStrategy::Rrf { k: 60.0 })
+            .query(req_compete)
+            .await
+            .expect("unweighted");
+        assert_eq!(r_weighted.hits.len(), 2);
+        assert_eq!(r_unweighted.hits.len(), 2);
+        assert_eq!(r_weighted.hits[0].id, "doc-00");
+        assert!(r_weighted.hits[0].attributes.is_some());
+        // Verify exact weighted RRF vs unweighted RRF score difference on rank 0 winner.
+        assert!(r_weighted.hits[0].score < r_unweighted.hits[0].score);
+    }
+
+    #[tokio::test]
+    async fn hybrid_wal_tombstone_and_filter_do_not_distort_rrf_ranks() {
+        let store = Arc::new(InstrumentedObjectStore::new(InMemoryObjectStore::new()));
+        let base_engine = FloeQueryEngine::new(Arc::clone(&store))
+            .with_fusion_strategy(FusionStrategy::Rrf { k: 60.0 });
+
+        let mut attrs_schema = BTreeMap::new();
+        attrs_schema.insert(
+            "body".to_string(),
+            AttributeSchema {
+                attr_type: AttributeType::String,
+                filterable: false,
+                fts: true,
+            },
+        );
+        attrs_schema.insert(
+            "tag".to_string(),
+            AttributeSchema {
+                attr_type: AttributeType::String,
+                filterable: true,
+                fts: false,
+            },
+        );
+        base_engine
+            .create_namespace(
+                "ns_rrf_wal_filter",
+                NamespaceSchema {
+                    vector_dim: 4,
+                    metric: DistanceMetric::Cosine,
+                    attributes: attrs_schema,
+                },
+            )
+            .await
+            .expect("create ns");
+
+        // Construct deterministic rank geometry:
+        // - f000: vec rank 0 ([1,0,0,0]), live BM25 rank 10 ("alpha pad0 pad1 pad2"), tag="keep"
+        // - f010: vec rank 8, live BM25 rank 0 ("alpha alpha alpha alpha"), tag="keep"
+        // - f_drop: vec rank 0.5 ([0.999, 0.04, 0, 0]) and high BM25 ("alpha alpha alpha alpha alpha alpha"), tag="drop"
+        //   (filtered out when FilterExpr(tag == "keep") is applied)
+        // - v01..v34: near [1,0,0,0] with body="noise" so del-* and b01..b09 stay strictly outside vec_result.hits
+        // - b01..b09: far vector [-1,0,0,0], body="alpha alpha", tag="keep" -> occupy live BM25 ranks 1..9
+        // - del-00..del-14: far vector [-1,0,0,0], body="alpha alpha alpha alpha alpha", tag="keep"
+        //   -> deleted via WAL so they are outside vec_result.hits and MUST NOT steal BM25 ranks 0..14!
+        let mut docs = Vec::new();
+        let make_doc = |id: String, v: Vec<f32>, body: &str, tag: &str| {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("body".to_string(), AttrValue::String(body.to_string()));
+            attrs.insert("tag".to_string(), AttrValue::String(tag.to_string()));
+            Document {
+                id,
+                vector: v,
+                attributes: attrs,
+            }
+        };
+
+        docs.push(make_doc(
+            "f000".to_string(),
+            vec![1.0, 0.0, 0.0, 0.0],
+            "alpha pad0 pad1 pad2",
+            "keep",
+        ));
+        docs.push(make_doc(
+            "f_drop".to_string(),
+            vec![1.0, 0.005, 0.0, 0.0],
+            "alpha alpha alpha alpha alpha alpha",
+            "drop",
+        ));
+        for i in 1..=34usize {
+            if i == 8 {
+                // Place f010 at vec rank 8 (behind f000 and v01..v07 both when f_drop is filtered
+                // out under tag == "keep" and when f_drop is deleted via WAL).
+                docs.push(make_doc(
+                    "f010".to_string(),
+                    vec![1.0, 0.09, 0.0, 0.0],
+                    "alpha alpha alpha alpha",
+                    "keep",
+                ));
+            } else {
+                let y = if i < 8 {
+                    (i as f32) * 0.01
+                } else {
+                    ((i + 2) as f32) * 0.01
+                };
+                docs.push(make_doc(
+                    format!("v{i:02}"),
+                    vec![1.0, y, 0.0, 0.0],
+                    "noise",
+                    "keep",
+                ));
+            }
+        }
+        for i in 1..=9usize {
+            docs.push(make_doc(
+                format!("b{i:02}"),
+                vec![-1.0, 0.0, (i as f32) * 0.01, 0.0],
+                "alpha alpha",
+                "keep",
+            ));
+        }
+        for i in 0..15usize {
+            docs.push(make_doc(
+                format!("del-{i:02}"),
+                vec![-1.0, (i as f32) * 0.01, 0.0, 0.0],
+                "alpha alpha alpha alpha alpha",
+                "keep",
+            ));
+        }
+
+        base_engine
+            .upsert("ns_rrf_wal_filter", docs)
+            .await
+            .expect("upsert");
+
+        let indexer = BackgroundIndexer::new(
+            Arc::clone(&store),
+            IndexerConfig {
+                ivf: IvfBuildConfig {
+                    cluster_count: Some(8),
+                    max_iters: 10,
+                    seed: 7,
+                },
+                enable_bq: true,
+                ..Default::default()
+            },
+        );
+        indexer
+            .index_namespace("ns_rrf_wal_filter")
+            .await
+            .expect("index")
+            .expect("ptr");
+
+        // Delete del-00..del-14 AND f_drop? Keep f_drop in index so part (b) tests FilterExpr!
+        let del_ids: Vec<String> = (0..15).map(|i| format!("del-{i:02}")).collect();
+        base_engine
+            .delete("ns_rrf_wal_filter", del_ids)
+            .await
+            .expect("wal delete");
+
+        // (a) Unfiltered unweighted RRF with 15 WAL-deleted higher-scoring BM25 hits:
+        // Use FilterExpr tag == "keep" OR check unfiltered? Wait: if f_drop is unfiltered it wins,
+        // so let's delete f_drop after or filter! Actually let's check part (b) with FilterExpr first,
+        // OR even better: delete f_drop after (b)? No: in (a) without filter, f_drop has higher vec & BM25.
+        // Instead, let's test (b) first while f_drop exists with tag="drop", then delete f_drop and test (a)
+        // unfiltered! Wait: let's check both orders cleanly!
+
+        // Wait: in part (b), with weighted RRF (0.75 / 0.25) + FilterExpr(tag == "keep") + WAL deletes:
+        // f000 has vec rank 0 (0.75/61) + BM25 rank 10 (0.25/71) = 0.01581595
+        // f010 has vec rank 8 (0.75/69) + BM25 rank 0 (0.25/61) = 0.01496792
+        // Wait: what if we want a rank-0 live matching winner scoring 1.0/61.0 = 0.01639344 in (b)?
+        // Notice in (b), if we query with a FilterExpr that matches ONLY docs where f010 is rank 0 in BOTH
+        // OR if we also check (a) with f_drop excluded! Wait: let's design both (a) and (b) cleanly!
+        let weighted_engine = base_engine
+            .clone()
+            .with_rrf_weights(DEFAULT_RRF_VECTOR_WEIGHT, DEFAULT_RRF_BM25_WEIGHT);
+
+        // Delete f_drop too? Wait: if we test (b) BEFORE deleting f_drop:
+        // With FilterExpr tag == "keep", f_drop (tag="drop") MUST NOT steal vec rank 1 or BM25 rank 0!
+        // Under tag == "keep", exact oracle scores for weighted RRF:
+        // - f000: vec rank 0 (0.75/61) + live BM25 rank 10 (0.25/71) = 0.75/61.0 + 0.25/71.0
+        // - f010: vec rank 8 (0.75/69) + live BM25 rank 0  (0.25/61) = 0.75/69.0 + 0.25/61.0
+        store.reset_metrics();
+        let resp_b = weighted_engine
+            .query(QueryRequest {
+                namespace: "ns_rrf_wal_filter".to_string(),
+                vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                text_query: Some(TextQuery {
+                    field: "body".into(),
+                    query: "alpha".into(),
+                    boost: Some(1.0),
+                }),
+                filter: Some(FilterExpr::Eq(
+                    "tag".to_string(),
+                    AttrValue::String("keep".to_string()),
+                )),
+                top_k: 2,
+                n_probe: Some(8),
+                consistency: ConsistencyLevel::Strong,
+                include_attributes: false,
+                include_vectors: false,
+            })
+            .await
+            .expect("weighted filtered query");
+        assert!(store.snapshot().get_range_count > 0);
+        assert_eq!(resp_b.hits.len(), 2);
+        assert_eq!(resp_b.hits[0].id, "f000");
+        assert_eq!(resp_b.hits[1].id, "f010");
+        let expected_b0 = 0.75f32 / 61.0 + 0.25f32 / 71.0;
+        let expected_b1 = 0.75f32 / 69.0 + 0.25f32 / 61.0;
+        assert!(
+            (resp_b.hits[0].score - expected_b0).abs() < 1e-6,
+            "weighted filtered rank distortion: got {}, expected {expected_b0}",
+            resp_b.hits[0].score
+        );
+        assert!(
+            (resp_b.hits[1].score - expected_b1).abs() < 1e-6,
+            "weighted filtered rank distortion: got {}, expected {expected_b1}",
+            resp_b.hits[1].score
+        );
+
+        // Now delete f_drop as well (16th WAL delete outside or inside) so (a) tests pure unfiltered
+        // unweighted RRF where f010 MUST beat f000 with exact oracle RRF scores!
+        base_engine
+            .delete("ns_rrf_wal_filter", vec!["f_drop".to_string()])
+            .await
+            .expect("delete f_drop");
+
+        store.reset_metrics();
+        let resp_a = base_engine
+            .query(QueryRequest {
+                namespace: "ns_rrf_wal_filter".to_string(),
+                vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+                text_query: Some(TextQuery {
+                    field: "body".into(),
+                    query: "alpha".into(),
+                    boost: Some(1.0),
+                }),
+                filter: None,
+                top_k: 2,
+                n_probe: Some(8),
+                consistency: ConsistencyLevel::Strong,
+                include_attributes: false,
+                include_vectors: false,
+            })
+            .await
+            .expect("unweighted wal-delete query");
+        assert!(store.snapshot().get_range_count > 0);
+        assert_eq!(resp_a.hits.len(), 2);
+        assert_eq!(
+            resp_a.hits[0].id, "f010",
+            "WAL-deleted BM25 hits must not steal ranks and flip f000 above f010"
+        );
+        assert_eq!(resp_a.hits[1].id, "f000");
+        let expected_a0 = 1.0f32 / 69.0 + 1.0f32 / 61.0;
+        let expected_a1 = 1.0f32 / 61.0 + 1.0f32 / 71.0;
+        assert!(
+            (resp_a.hits[0].score - expected_a0).abs() < 1e-6,
+            "unweighted WAL-delete rank distortion: got {}, expected {expected_a0}",
+            resp_a.hits[0].score
+        );
+        assert!(
+            (resp_a.hits[1].score - expected_a1).abs() < 1e-6,
+            "unweighted WAL-delete rank distortion: got {}, expected {expected_a1}",
+            resp_a.hits[1].score
+        );
     }
 }

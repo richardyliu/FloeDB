@@ -21,6 +21,108 @@ pub const CLUSTER_DIRECTORY_ENTRY_V2_LEN: usize = CENTROIDS_V2_DIR_ENTRY_LEN;
 pub const CLUSTER_BLOCK_HEADER_LEN: usize = 24;
 pub const CLUSTER_ALIGNMENT: usize = 64;
 
+pub const CENTROID_DTYPE_FP32: u8 = 0;
+pub const CENTROID_DTYPE_FP16: u8 = 1;
+
+fn u8_to_centroid_dtype(key: &str, value: u8) -> Result<u8> {
+    match value {
+        CENTROID_DTYPE_FP32 | CENTROID_DTYPE_FP16 => Ok(value),
+        other => Err(FloeError::CorruptData {
+            key: key.to_string(),
+            reason: format!("unknown centroid_dtype byte {other}"),
+        }),
+    }
+}
+
+fn centroid_dtype_elem_bytes(dtype: u8) -> usize {
+    match dtype {
+        CENTROID_DTYPE_FP16 => 2,
+        _ => 4,
+    }
+}
+
+/// Pure-Rust IEEE-754 binary16 conversion with round-to-nearest-even, subnormal, Inf, and NaN support.
+#[inline]
+pub fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 0xFF {
+        if mant == 0 {
+            return sign | 0x7C00;
+        }
+        let nan_mant = ((mant >> 13) as u16) | 0x0200;
+        return sign | 0x7C00 | nan_mant;
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+
+    if unbiased >= -14 {
+        let mut f16_exp = (unbiased + 15) as u32;
+        let top = mant >> 13;
+        let rem = mant & 0x1FFF;
+        let round_up = rem > 0x1000 || (rem == 0x1000 && (top & 1) == 1);
+        let mut rounded_mant = top + u32::from(round_up);
+        if rounded_mant >= 0x0400 {
+            f16_exp += 1;
+            rounded_mant = 0;
+            if f16_exp >= 31 {
+                return sign | 0x7C00;
+            }
+        }
+        return sign | ((f16_exp as u16) << 10) | (rounded_mant as u16);
+    }
+
+    if unbiased < -25 || exp == 0 {
+        return sign;
+    }
+
+    // Subnormal range: unbiased in [-25, -15], exp in [102, 112].
+    let sig = 0x0080_0000 | mant;
+    let shift = (126 - exp) as u32; // in [14, 24]
+    let top = sig >> shift;
+    let rem_mask = (1u32 << shift) - 1;
+    let rem = sig & rem_mask;
+    let half = 1u32 << (shift - 1);
+    let round_up = rem > half || (rem == half && (top & 1) == 1);
+    let rounded = top + u32::from(round_up);
+    sign | (rounded as u16)
+}
+
+/// Pure-Rust IEEE-754 binary16 to binary32 conversion.
+#[inline]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits as u32) & 0x8000) << 16;
+    let exp = (bits >> 10) & 0x1F;
+    let mant = (bits & 0x03FF) as u32;
+
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let shift = mant.leading_zeros() - 22;
+        let exp_f32 = 112 - shift;
+        let mant_f32 = ((mant << (shift + 1)) & 0x03FF) << 13;
+        return f32::from_bits(sign | (exp_f32 << 23) | mant_f32);
+    }
+
+    if exp == 31 {
+        if mant == 0 {
+            return f32::from_bits(sign | 0x7F80_0000);
+        }
+        return f32::from_bits(sign | 0x7FC0_0000 | (mant << 13));
+    }
+
+    let exp_f32 = (exp as u32) + 112;
+    let mant_f32 = mant << 13;
+    f32::from_bits(sign | (exp_f32 << 23) | mant_f32)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum StorageLayout {
@@ -321,7 +423,22 @@ impl CentroidsFile {
     }
 
     /// Encodes `self` in v2 format (`format_version = 2`, 44B header, 56B dir entries, key table).
+    /// Emits FP16 (`CENTROID_DTYPE_FP16`) by default; use [`Self::encode_v2_fp32`] for FP32 encoding.
     pub fn encode_v2(&self) -> Result<Vec<u8>> {
+        self.encode_v2_fp16()
+    }
+
+    /// Encodes `self` in v2 format with FP32 centroids (`centroid_dtype = CENTROID_DTYPE_FP32`).
+    pub fn encode_v2_fp32(&self) -> Result<Vec<u8>> {
+        self.encode_v2_with_dtype(CENTROID_DTYPE_FP32)
+    }
+
+    /// Encodes `self` in v2 format with IEEE-754 binary16 centroids (`centroid_dtype = CENTROID_DTYPE_FP16`).
+    pub fn encode_v2_fp16(&self) -> Result<Vec<u8>> {
+        self.encode_v2_with_dtype(CENTROID_DTYPE_FP16)
+    }
+
+    fn encode_v2_with_dtype(&self, centroid_dtype: u8) -> Result<Vec<u8>> {
         let cluster_count = self.cluster_count as usize;
         let vector_dim = self.vector_dim as usize;
         if self.directory.len() != cluster_count {
@@ -372,9 +489,10 @@ impl CentroidsFile {
             }
         }
 
+        let elem_bytes = centroid_dtype_elem_bytes(centroid_dtype);
         let total_capacity = (CENTROIDS_V2_HEADER_LEN as usize)
             + cluster_count * CLUSTER_DIRECTORY_ENTRY_V2_LEN
-            + expected_floats * 4
+            + expected_floats * elem_bytes
             + self.key_table.len()
             + 4;
         let mut buf = Vec::with_capacity(total_capacity);
@@ -385,7 +503,7 @@ impl CentroidsFile {
         buf.push(metric_to_u8(self.metric));
         buf.push(quant_to_u8(self.quant_type));
         buf.push(storage_layout_to_u8(self.storage_layout));
-        buf.push(0u8); // reserved
+        buf.push(centroid_dtype);
         buf.extend_from_slice(&self.bq_padded_bits.to_le_bytes());
         buf.extend_from_slice(&self.bq_rotation_seed.to_le_bytes());
         buf.extend_from_slice(&key_table_len.to_le_bytes());
@@ -393,8 +511,14 @@ impl CentroidsFile {
         for entry in &self.directory {
             entry.write_to_v2(&mut buf);
         }
-        for &v in &self.centroids {
-            buf.extend_from_slice(&v.to_le_bytes());
+        if centroid_dtype == CENTROID_DTYPE_FP16 {
+            for &v in &self.centroids {
+                buf.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+            }
+        } else {
+            for &v in &self.centroids {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
         }
         buf.extend_from_slice(&self.key_table);
 
@@ -423,6 +547,7 @@ impl CentroidsFile {
             header_len,
             dir_entry_len,
             storage_layout,
+            centroid_dtype,
             bq_padded_bits,
             bq_rotation_seed,
             key_table_len,
@@ -432,13 +557,14 @@ impl CentroidsFile {
                 CENTROIDS_HEADER_LEN as usize,
                 CLUSTER_DIRECTORY_ENTRY_LEN,
                 StorageLayout::Monolithic,
+                CENTROID_DTYPE_FP32,
                 0u32,
                 0u64,
                 0usize,
             )
         } else {
             let layout = u8_to_storage_layout(key, read_u8(key, payload, 26)?)?;
-            let _reserved = read_u8(key, payload, 27)?;
+            let dtype = u8_to_centroid_dtype(key, read_u8(key, payload, 27)?)?;
             let padded_bits = read_u32_le(key, payload, 28)?;
             let rotation_seed = read_u64_le(key, payload, 32)?;
             let kt_len = read_u32_le(key, payload, 40)? as usize;
@@ -446,6 +572,7 @@ impl CentroidsFile {
                 CENTROIDS_V2_HEADER_LEN as usize,
                 CLUSTER_DIRECTORY_ENTRY_V2_LEN,
                 layout,
+                dtype,
                 padded_bits,
                 rotation_seed,
                 kt_len,
@@ -464,9 +591,10 @@ impl CentroidsFile {
             key: key.to_string(),
             reason: "centroids matrix float count overflow".to_string(),
         })?;
+        let elem_bytes = centroid_dtype_elem_bytes(centroid_dtype);
         let centroid_bytes =
             centroid_floats
-                .checked_mul(4)
+                .checked_mul(elem_bytes)
                 .ok_or_else(|| FloeError::CorruptData {
                     key: key.to_string(),
                     reason: "centroids matrix byte size overflow".to_string(),
@@ -502,7 +630,11 @@ impl CentroidsFile {
             cursor += dir_entry_len;
         }
 
-        let centroids = read_f32_vec_le(key, payload, cursor, centroid_floats)?;
+        let centroids = if centroid_dtype == CENTROID_DTYPE_FP16 {
+            read_f16_vec_le(key, payload, cursor, centroid_floats)?
+        } else {
+            read_f32_vec_le(key, payload, cursor, centroid_floats)?
+        };
         cursor += centroid_bytes;
         let key_table = payload[cursor..expected_len].to_vec();
 
@@ -600,6 +732,7 @@ pub struct CentroidsSlice<'a> {
     pub metric: DistanceMetric,
     pub quant_type: QuantType,
     pub storage_layout: StorageLayout,
+    pub centroid_dtype: u8,
     pub bq_padded_bits: u32,
     pub bq_rotation_seed: u64,
     dir_entry_len: usize,
@@ -617,6 +750,10 @@ pub struct SelectedCluster {
 }
 
 impl<'a> CentroidsSlice<'a> {
+    pub fn is_fp16(&self) -> bool {
+        self.centroid_dtype == CENTROID_DTYPE_FP16
+    }
+
     pub fn decode(key: &'a str, data: &'a [u8]) -> Result<Self> {
         let payload = verify_crc32c_footer(key, data)?;
         let hdr = CommonHeader::decode_versioned(
@@ -638,6 +775,7 @@ impl<'a> CentroidsSlice<'a> {
             header_len,
             dir_entry_len,
             storage_layout,
+            centroid_dtype,
             bq_padded_bits,
             bq_rotation_seed,
             key_table_len,
@@ -647,13 +785,14 @@ impl<'a> CentroidsSlice<'a> {
                 CENTROIDS_HEADER_LEN as usize,
                 CLUSTER_DIRECTORY_ENTRY_LEN,
                 StorageLayout::Monolithic,
+                CENTROID_DTYPE_FP32,
                 0u32,
                 0u64,
                 0usize,
             )
         } else {
             let layout = u8_to_storage_layout(key, read_u8(key, payload, 26)?)?;
-            let _reserved = read_u8(key, payload, 27)?;
+            let dtype = u8_to_centroid_dtype(key, read_u8(key, payload, 27)?)?;
             let padded_bits = read_u32_le(key, payload, 28)?;
             let rotation_seed = read_u64_le(key, payload, 32)?;
             let kt_len = read_u32_le(key, payload, 40)? as usize;
@@ -661,6 +800,7 @@ impl<'a> CentroidsSlice<'a> {
                 CENTROIDS_V2_HEADER_LEN as usize,
                 CLUSTER_DIRECTORY_ENTRY_V2_LEN,
                 layout,
+                dtype,
                 padded_bits,
                 rotation_seed,
                 kt_len,
@@ -675,9 +815,10 @@ impl<'a> CentroidsSlice<'a> {
                     key: key.to_string(),
                     reason: "centroids directory size overflow".to_string(),
                 })?;
+        let elem_bytes = centroid_dtype_elem_bytes(centroid_dtype);
         let centroid_bytes = cc
             .checked_mul(dim)
-            .and_then(|v| v.checked_mul(4))
+            .and_then(|v| v.checked_mul(elem_bytes))
             .ok_or_else(|| FloeError::CorruptData {
                 key: key.to_string(),
                 reason: "centroids matrix byte size overflow".to_string(),
@@ -713,6 +854,7 @@ impl<'a> CentroidsSlice<'a> {
             metric,
             quant_type,
             storage_layout,
+            centroid_dtype,
             bq_padded_bits,
             bq_rotation_seed,
             dir_entry_len,
@@ -777,7 +919,11 @@ impl<'a> CentroidsSlice<'a> {
             });
         }
         let dim = self.vector_dim as usize;
-        read_f32_vec_le(self.key, self.centroids_bytes, cluster_idx * dim * 4, dim)
+        if self.centroid_dtype == CENTROID_DTYPE_FP16 {
+            read_f16_vec_le(self.key, self.centroids_bytes, cluster_idx * dim * 2, dim)
+        } else {
+            read_f32_vec_le(self.key, self.centroids_bytes, cluster_idx * dim * 4, dim)
+        }
     }
 
     /// Selects up to `n_probe` non-empty clusters (filtered by `allowed_clusters`) sorted by
@@ -811,7 +957,9 @@ impl<'a> CentroidsSlice<'a> {
             return Ok(Vec::new());
         }
 
-        let aligned_centroids: Option<&[f32]> = if cfg!(target_endian = "little") {
+        let is_fp16 = self.centroid_dtype == CENTROID_DTYPE_FP16;
+
+        let aligned_centroids: Option<&[f32]> = if !is_fp16 && cfg!(target_endian = "little") {
             // SAFETY: `align_to` validates pointer alignment at runtime.
             let (prefix, aligned, suffix) = unsafe { self.centroids_bytes.align_to::<f32>() };
             if prefix.is_empty() && suffix.is_empty() {
@@ -831,7 +979,11 @@ impl<'a> CentroidsSlice<'a> {
 
         let mut batch_scores = Vec::new();
         if allowed_clusters.is_none() {
-            if let Some(floats) = aligned_centroids {
+            if is_fp16 {
+                let decoded = read_f16_vec_le(self.key, self.centroids_bytes, 0, cc * dim)?;
+                batch_scores.resize(cc, 0.0f32);
+                score_fp32_batch_simd(self.metric, query, &decoded, dim, &mut batch_scores);
+            } else if let Some(floats) = aligned_centroids {
                 batch_scores.resize(cc, 0.0f32);
                 score_fp32_batch_simd(self.metric, query, floats, dim, &mut batch_scores);
             }
@@ -855,6 +1007,12 @@ impl<'a> CentroidsSlice<'a> {
 
             let score = if !batch_scores.is_empty() {
                 batch_scores[idx]
+            } else if is_fp16 {
+                copy_unaligned_f16(
+                    &self.centroids_bytes[idx * dim * 2..(idx + 1) * dim * 2],
+                    &mut scratch,
+                );
+                score_vector_simd(self.metric, query, &scratch)
             } else {
                 match aligned_centroids {
                     Some(floats) => {
@@ -1856,6 +2014,26 @@ fn copy_unaligned_f32(bytes: &[u8], out: &mut [f32]) {
     }
 }
 
+#[inline]
+fn copy_unaligned_f16(bytes: &[u8], out: &mut [f32]) {
+    for (dst, chunk) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        *dst = f16_to_f32(u16::from_le_bytes(*chunk));
+    }
+}
+
+fn read_f16_vec_le(key: &str, data: &[u8], offset: usize, count: usize) -> Result<Vec<f32>> {
+    let byte_len = count.checked_mul(2).ok_or_else(|| FloeError::CorruptData {
+        key: key.to_string(),
+        reason: format!("f16 slice count overflow: {count}"),
+    })?;
+    let bytes = read_slice(key, data, offset, byte_len)?;
+    let mut out = Vec::with_capacity(count);
+    for chunk in bytes.as_chunks::<2>().0 {
+        out.push(f16_to_f32(u16::from_le_bytes(*chunk)));
+    }
+    Ok(out)
+}
+
 fn read_u32_vec_le(key: &str, data: &[u8], offset: usize, count: usize) -> Result<Vec<u32>> {
     let byte_len = count.checked_mul(4).ok_or_else(|| FloeError::CorruptData {
         key: key.to_string(),
@@ -1938,5 +2116,254 @@ impl Ord for MinScoreEntry {
             .score
             .total_cmp(&self.score)
             .then_with(|| self.key_tie.cmp(&other.key_tie))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ieee754_f16_conversion_edge_cases() {
+        // Zeros
+        assert_eq!(f32_to_f16(0.0), 0x0000);
+        assert_eq!(f32_to_f16(-0.0), 0x8000);
+        assert_eq!(f16_to_f32(0x0000).to_bits(), 0.0f32.to_bits());
+        assert_eq!(f16_to_f32(0x8000).to_bits(), (-0.0f32).to_bits());
+
+        // Exact values
+        assert_eq!(f32_to_f16(1.0), 0x3C00);
+        assert_eq!(f32_to_f16(-2.0), 0xC000);
+        assert_eq!(f32_to_f16(65504.0), 0x7BFF);
+        assert_eq!(f16_to_f32(0x3C00), 1.0);
+        assert_eq!(f16_to_f32(0xC000), -2.0);
+        assert_eq!(f16_to_f32(0x7BFF), 65504.0);
+
+        // Overflow -> Inf
+        assert_eq!(f32_to_f16(65520.0), 0x7C00);
+        assert_eq!(f32_to_f16(-70000.0), 0xFC00);
+        assert!(f16_to_f32(0x7C00).is_infinite() && f16_to_f32(0x7C00).is_sign_positive());
+        assert!(f16_to_f32(0xFC00).is_infinite() && f16_to_f32(0xFC00).is_sign_negative());
+
+        // Inf and NaN
+        assert_eq!(f32_to_f16(f32::INFINITY), 0x7C00);
+        assert_eq!(f32_to_f16(f32::NEG_INFINITY), 0xFC00);
+        let nan_bits = f32_to_f16(f32::NAN);
+        assert!(f16_to_f32(nan_bits).is_nan());
+
+        // Smallest subnormal: 2^-24
+        let min_sub = 2.0f32.powi(-24);
+        assert_eq!(f32_to_f16(min_sub), 0x0001);
+        assert_eq!(f16_to_f32(0x0001), min_sub);
+
+        // Largest subnormal: (1023) * 2^-24 = 2^-14 - 2^-24
+        let max_sub = 1023.0 * min_sub;
+        assert_eq!(f32_to_f16(max_sub), 0x03FF);
+        assert_eq!(f16_to_f32(0x03FF), max_sub);
+
+        // Smallest normal: 2^-14
+        let min_norm = 2.0f32.powi(-14);
+        assert_eq!(f32_to_f16(min_norm), 0x0400);
+        assert_eq!(f16_to_f32(0x0400), min_norm);
+
+        // Underflow to signed zero (round-to-nearest-even at 2^-25 -> 0)
+        assert_eq!(f32_to_f16(2.0f32.powi(-25)), 0x0000);
+        assert_eq!(f32_to_f16(-2.0f32.powi(-25)), 0x8000);
+
+        // Round-to-nearest-even at 1.0 + 0.5 * ulp (ulp = 2^-10)
+        let half_ulp = 2.0f32.powi(-11);
+        // Even LSB (0) rounds down; odd LSB (1) rounds up
+        assert_eq!(f32_to_f16(1.0 + half_ulp), 0x3C00);
+        assert_eq!(f32_to_f16(1.0 + 3.0 * half_ulp), 0x3C02);
+
+        // Exhaustive check: every finite f16 bit pattern round-trips identically through f16_to_f32 -> f32_to_f16.
+        for bits in 0u16..=u16::MAX {
+            let f = f16_to_f32(bits);
+            if f.is_nan() {
+                assert!(f16_to_f32(f32_to_f16(f)).is_nan());
+            } else {
+                assert_eq!(
+                    f32_to_f16(f),
+                    bits,
+                    "round-trip failed for f16 bits {bits:#06x} ({f})"
+                );
+            }
+        }
+    }
+
+    fn make_sample_centroids(cluster_count: u32, dim: u32) -> CentroidsFile {
+        let mut entries = Vec::with_capacity(cluster_count as usize);
+        let mut pst_keys = Vec::with_capacity(cluster_count as usize);
+        let mut bq_keys = Vec::with_capacity(cluster_count as usize);
+        let mut centroids = Vec::with_capacity((cluster_count * dim) as usize);
+
+        for cid in 0..cluster_count {
+            entries.push(ClusterDirectoryEntry {
+                cluster_id: cid,
+                doc_count: 10,
+                postings_offset: 16,
+                postings_len: 128,
+                bq_offset: 40,
+                bq_len: 64,
+                attr_offset_idx: cid,
+                postings_key_off: 0,
+                postings_key_len: 0,
+                bq_key_off: 0,
+                bq_key_len: 0,
+            });
+            pst_keys.push(Some(format!("namespaces/ns/clusters/{cid:04}.pst")));
+            bq_keys.push(Some(format!("namespaces/ns/clusters/{cid:04}.bq")));
+            for d in 0..dim {
+                let angle = ((cid * 17 + d * 7) as f32) * 0.13;
+                centroids.push(angle.sin() * 2.5);
+            }
+        }
+        let key_table = CentroidsFile::build_key_table(&mut entries, &pst_keys, &bq_keys)
+            .expect("build key table");
+
+        CentroidsFile {
+            format_version: FORMAT_VERSION_V2,
+            cluster_count,
+            vector_dim: dim,
+            metric: DistanceMetric::Cosine,
+            quant_type: QuantType::Rabitq1Bit,
+            storage_layout: StorageLayout::ClusterSharded,
+            bq_padded_bits: dim.next_power_of_two().max(64),
+            bq_rotation_seed: 42,
+            directory: entries,
+            centroids,
+            key_table,
+        }
+    }
+
+    #[test]
+    fn centroids_fp16_and_fp32_roundtrip_and_corrupt_dtype_rejection() {
+        let cen = make_sample_centroids(16, 64);
+
+        // Default encode_v2 emits FP16 (byte[27] == 1), while encode_v2_fp32 emits FP32 (byte[27] == 0).
+        let bytes_default = cen.encode_v2().expect("encode_v2");
+        let bytes_fp32 = cen.encode_v2_fp32().expect("encode_v2_fp32");
+        assert_eq!(bytes_fp32[27], CENTROID_DTYPE_FP32);
+
+        // FP16 encoding emits byte[27] == 1 and saves exactly cluster_count * dim * 2 bytes.
+        let bytes_fp16 = cen.encode_v2_fp16().expect("encode_v2_fp16");
+        assert_eq!(bytes_default, bytes_fp16);
+        assert_eq!(bytes_fp16[27], CENTROID_DTYPE_FP16);
+        assert_eq!(
+            bytes_fp32.len() - bytes_fp16.len(),
+            (cen.cluster_count * cen.vector_dim * 2) as usize
+        );
+
+        // Both CentroidsFile::decode and CentroidsSlice::decode handle FP32 and FP16 transparently.
+        let decoded_fp32 = CentroidsFile::decode("centroids.bin", &bytes_fp32).expect("decode32");
+        assert_eq!(decoded_fp32, cen);
+        let slice_fp32 = CentroidsSlice::decode("centroids.bin", &bytes_fp32).expect("slice32");
+        assert_eq!(slice_fp32.centroid_dtype, CENTROID_DTYPE_FP32);
+        assert!(!slice_fp32.is_fp16());
+
+        let decoded_fp16 = CentroidsFile::decode("centroids.bin", &bytes_fp16).expect("decode16");
+        assert_eq!(decoded_fp16.directory, cen.directory);
+        assert_eq!(decoded_fp16.key_table, cen.key_table);
+        for (a, b) in decoded_fp16.centroids.iter().zip(cen.centroids.iter()) {
+            assert!((a - b).abs() < 5e-3, "fp16 error too large: {a} vs {b}");
+        }
+
+        let slice_fp16 = CentroidsSlice::decode("centroids.bin", &bytes_fp16).expect("slice16");
+        assert_eq!(slice_fp16.centroid_dtype, CENTROID_DTYPE_FP16);
+        assert!(slice_fp16.is_fp16());
+        for cid in 0..cen.cluster_count as usize {
+            assert_eq!(
+                slice_fp16.centroid_vec(cid).expect("centroid_vec"),
+                decoded_fp16.centroid(cid).expect("centroid").to_vec()
+            );
+        }
+
+        // Corrupt dtype >= 2 with recomputed valid CRC must be rejected as CorruptData!
+        let mut bad_dtype = bytes_fp16[..bytes_fp16.len() - 4].to_vec();
+        bad_dtype[27] = 2;
+        append_crc32c_footer(&mut bad_dtype);
+        assert!(matches!(
+            CentroidsFile::decode("centroids.bin", &bad_dtype),
+            Err(FloeError::CorruptData { .. })
+        ));
+        assert!(matches!(
+            CentroidsSlice::decode("centroids.bin", &bad_dtype),
+            Err(FloeError::CorruptData { .. })
+        ));
+    }
+
+    #[test]
+    fn centroids_fp16_preserves_cluster_selection_recall_across_metrics() {
+        for metric in [
+            DistanceMetric::Cosine,
+            DistanceMetric::L2,
+            DistanceMetric::DotProduct,
+        ] {
+            let mut cen = make_sample_centroids(64, 128);
+            cen.metric = metric;
+            let bytes_fp32 = cen.encode_v2_fp32().expect("fp32");
+            let bytes_fp16 = cen.encode_v2_fp16().expect("fp16");
+
+            let s32 = CentroidsSlice::decode("centroids.bin", &bytes_fp32).expect("s32");
+            let s16 = CentroidsSlice::decode("centroids.bin", &bytes_fp16).expect("s16");
+
+            let mut mask = ClusterFilterMask::default();
+            for cid in (0..64u32).step_by(2) {
+                mask.allowed_clusters.insert(cid);
+            }
+
+            let mut overlap_unfiltered = 0usize;
+            let mut overlap_filtered = 0usize;
+            let num_queries = 16usize;
+            let n_probe = 8usize;
+
+            for q_idx in 0..num_queries {
+                let mut query = cen.centroid(q_idx * 3).expect("c").to_vec();
+                for (d, v) in query.iter_mut().enumerate() {
+                    *v += ((d as f32) * 0.01) - 0.5;
+                }
+
+                let top32 = s32
+                    .select_top_clusters_with_scores(&query, n_probe, None)
+                    .expect("top32");
+                let top16 = s16
+                    .select_top_clusters_with_scores(&query, n_probe, None)
+                    .expect("top16");
+                for c16 in &top16 {
+                    if top32
+                        .iter()
+                        .any(|c32| c32.entry.cluster_id == c16.entry.cluster_id)
+                    {
+                        overlap_unfiltered += 1;
+                    }
+                }
+
+                let f32_sel = s32
+                    .select_top_clusters_with_scores(&query, n_probe, Some(&mask))
+                    .expect("f32");
+                let f16_sel = s16
+                    .select_top_clusters_with_scores(&query, n_probe, Some(&mask))
+                    .expect("f16");
+                for c16 in &f16_sel {
+                    if f32_sel
+                        .iter()
+                        .any(|c32| c32.entry.cluster_id == c16.entry.cluster_id)
+                    {
+                        overlap_filtered += 1;
+                    }
+                }
+            }
+
+            let recall_unfiltered = overlap_unfiltered as f64 / (num_queries * n_probe) as f64;
+            let recall_filtered = overlap_filtered as f64 / (num_queries * n_probe) as f64;
+            assert!(
+                recall_unfiltered >= 0.98,
+                "metric {metric:?} FP16 unfiltered cluster overlap {recall_unfiltered:.3} < 0.98"
+            );
+            assert!(
+                recall_filtered >= 0.98,
+                "metric {metric:?} FP16 filtered cluster overlap {recall_filtered:.3} < 0.98"
+            );
+        }
     }
 }

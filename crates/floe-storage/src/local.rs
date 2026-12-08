@@ -44,7 +44,8 @@ pub struct LocalFsObjectStore {
     meta_root: PathBuf,
     tmp_root: PathBuf,
     stripes: Vec<Arc<Mutex<()>>>,
-    seq: AtomicU64,
+    seq: Arc<AtomicU64>,
+    fsync_on_write: bool,
 }
 
 impl LocalFsObjectStore {
@@ -67,8 +68,14 @@ impl LocalFsObjectStore {
             meta_root,
             tmp_root,
             stripes,
-            seq: AtomicU64::new(1),
+            seq: Arc::new(AtomicU64::new(1)),
+            fsync_on_write: true,
         })
+    }
+
+    pub fn with_fsync(mut self, enabled: bool) -> Self {
+        self.fsync_on_write = enabled;
+        self
     }
 
     fn stripe_lock(&self, key: &str) -> Arc<Mutex<()>> {
@@ -98,32 +105,37 @@ impl LocalFsObjectStore {
             .unwrap_or(0);
         format!("fs-{nanos:x}-{n:016x}")
     }
+}
 
-    fn create_temp_file(&self, contents: &[u8]) -> Result<(PathBuf, TempFileGuard)> {
-        for _ in 0..16 {
-            let n = self.seq.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = self
-                .tmp_root
-                .join(format!("tmp-{}-{n}.part", std::process::id()));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-            {
-                Ok(mut file) => {
-                    let guard = TempFileGuard::new(tmp_path.clone());
-                    file.write_all(contents)?;
+fn create_temp_file(
+    tmp_root: &Path,
+    seq: &AtomicU64,
+    contents: &[u8],
+    fsync_on_write: bool,
+) -> Result<(PathBuf, TempFileGuard)> {
+    for _ in 0..16 {
+        let n = seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = tmp_root.join(format!("tmp-{}-{n}.part", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(mut file) => {
+                let guard = TempFileGuard::new(tmp_path.clone());
+                file.write_all(contents)?;
+                if fsync_on_write {
                     file.sync_all()?;
-                    return Ok((tmp_path, guard));
                 }
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(FloeError::Io(e)),
+                return Ok((tmp_path, guard));
             }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(FloeError::Io(e)),
         }
-        Err(FloeError::Storage(
-            "failed to allocate unique temp file".to_string(),
-        ))
     }
+    Err(FloeError::Storage(
+        "failed to allocate unique temp file".to_string(),
+    ))
 }
 
 fn validate_relative_key(key: &str) -> Result<PathBuf> {
@@ -292,21 +304,24 @@ impl ObjectStore for LocalFsObjectStore {
     async fn put(&self, key: &str, bytes: Bytes) -> Result<PutResult> {
         let (data_path, meta_path) = self.validate_and_resolve(key)?;
         let etag = self.next_etag();
-        let (tmp_data, mut data_guard) = self.create_temp_file(&bytes)?;
-        let (tmp_meta, mut meta_guard) = self.create_temp_file(etag.as_bytes())?;
+        let tmp_root = self.tmp_root.clone();
+        let seq = Arc::clone(&self.seq);
+        let fsync_on_write = self.fsync_on_write;
 
         let lock = self.stripe_lock(key);
         let _guard = lock.lock().await;
 
         run_blocking(move || {
-            let _keep_data = &mut data_guard;
-            let _keep_meta = &mut meta_guard;
+            let (tmp_data, mut data_guard) =
+                create_temp_file(&tmp_root, &seq, &bytes, fsync_on_write)?;
+            let (tmp_meta, mut meta_guard) =
+                create_temp_file(&tmp_root, &seq, etag.as_bytes(), fsync_on_write)?;
             ensure_parent_dir(&data_path)?;
             ensure_parent_dir(&meta_path)?;
             fs::rename(&tmp_data, &data_path)?;
-            _keep_data.disarm();
+            data_guard.disarm();
             fs::rename(&tmp_meta, &meta_path)?;
-            _keep_meta.disarm();
+            meta_guard.disarm();
             Ok(PutResult { etag })
         })
         .await
@@ -316,28 +331,31 @@ impl ObjectStore for LocalFsObjectStore {
         let (data_path, meta_path) = self.validate_and_resolve(key)?;
         let key_owned = key.to_string();
         let etag = self.next_etag();
-        let (tmp_data, mut data_guard) = self.create_temp_file(&bytes)?;
-        let (tmp_meta, mut meta_guard) = self.create_temp_file(etag.as_bytes())?;
+        let tmp_root = self.tmp_root.clone();
+        let seq = Arc::clone(&self.seq);
+        let fsync_on_write = self.fsync_on_write;
 
         let lock = self.stripe_lock(key);
         let _guard = lock.lock().await;
 
         run_blocking(move || {
-            let _keep_data = &mut data_guard;
-            let _keep_meta = &mut meta_guard;
             if data_path.exists() {
                 return Err(FloeError::PreconditionFailed {
                     key: key_owned,
                     expected: None,
                 });
             }
+            let (tmp_data, mut data_guard) =
+                create_temp_file(&tmp_root, &seq, &bytes, fsync_on_write)?;
+            let (tmp_meta, mut meta_guard) =
+                create_temp_file(&tmp_root, &seq, etag.as_bytes(), fsync_on_write)?;
             ensure_parent_dir(&data_path)?;
             ensure_parent_dir(&meta_path)?;
             // `hard_link` is atomic at the OS VFS layer and fails with AlreadyExists on race.
             match fs::hard_link(&tmp_data, &data_path) {
                 Ok(()) => {
                     let _ = fs::remove_file(&tmp_data);
-                    _keep_data.disarm();
+                    data_guard.disarm();
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                     return Err(FloeError::PreconditionFailed {
@@ -348,7 +366,7 @@ impl ObjectStore for LocalFsObjectStore {
                 Err(e) => return Err(FloeError::Io(e)),
             }
             fs::rename(&tmp_meta, &meta_path)?;
-            _keep_meta.disarm();
+            meta_guard.disarm();
             Ok(PutResult { etag })
         })
         .await
@@ -364,15 +382,14 @@ impl ObjectStore for LocalFsObjectStore {
         let key_owned = key.to_string();
         let expected_owned = expected_etag.to_string();
         let new_etag = self.next_etag();
-        let (tmp_data, mut data_guard) = self.create_temp_file(&bytes)?;
-        let (tmp_meta, mut meta_guard) = self.create_temp_file(new_etag.as_bytes())?;
+        let tmp_root = self.tmp_root.clone();
+        let seq = Arc::clone(&self.seq);
+        let fsync_on_write = self.fsync_on_write;
 
         let lock = self.stripe_lock(key);
         let _guard = lock.lock().await;
 
         run_blocking(move || {
-            let _keep_data = &mut data_guard;
-            let _keep_meta = &mut meta_guard;
             if !data_path.exists() {
                 return Err(FloeError::PreconditionFailed {
                     key: key_owned,
@@ -386,12 +403,16 @@ impl ObjectStore for LocalFsObjectStore {
                     expected: Some(expected_owned),
                 });
             }
+            let (tmp_data, mut data_guard) =
+                create_temp_file(&tmp_root, &seq, &bytes, fsync_on_write)?;
+            let (tmp_meta, mut meta_guard) =
+                create_temp_file(&tmp_root, &seq, new_etag.as_bytes(), fsync_on_write)?;
             ensure_parent_dir(&data_path)?;
             ensure_parent_dir(&meta_path)?;
             fs::rename(&tmp_data, &data_path)?;
-            _keep_data.disarm();
+            data_guard.disarm();
             fs::rename(&tmp_meta, &meta_path)?;
-            _keep_meta.disarm();
+            meta_guard.disarm();
             Ok(PutResult { etag: new_etag })
         })
         .await
@@ -428,5 +449,123 @@ impl ObjectStore for LocalFsObjectStore {
             Ok(out)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn with_fsync_false_preserves_atomic_cas_put_if_not_exists_and_read_after_write() {
+        let dir = tempdir().expect("tempdir");
+        let store = Arc::new(
+            LocalFsObjectStore::new(dir.path())
+                .expect("local fs")
+                .with_fsync(false),
+        );
+        assert!(!store.fsync_on_write);
+
+        // Concurrent overlapping puts via tokio::join!
+        let (r1, r2) = tokio::join!(
+            store.put(
+                "namespaces/fsync/wal/0001.wal",
+                Bytes::from_static(b"wal-1")
+            ),
+            store.put(
+                "namespaces/fsync/wal/0002.wal",
+                Bytes::from_static(b"wal-2")
+            ),
+        );
+        let p1 = r1.expect("put 1");
+        let p2 = r2.expect("put 2");
+        let g1 = store
+            .get("namespaces/fsync/wal/0001.wal")
+            .await
+            .expect("get 1");
+        let g2 = store
+            .get("namespaces/fsync/wal/0002.wal")
+            .await
+            .expect("get 2");
+        assert_eq!(g1.bytes, Bytes::from_static(b"wal-1"));
+        assert_eq!(g1.etag, p1.etag);
+        assert_eq!(g2.bytes, Bytes::from_static(b"wal-2"));
+        assert_eq!(g2.etag, p2.etag);
+
+        // put_if_not_exists exclusivity under concurrent contention
+        let mut handles = Vec::new();
+        for i in 0..32usize {
+            let s = Arc::clone(&store);
+            handles.push(tokio::spawn(async move {
+                s.put_if_not_exists(
+                    "namespaces/fsync/wal/0003.wal",
+                    Bytes::from(format!("writer-{i}")),
+                )
+                .await
+            }));
+        }
+        let mut wins = 0;
+        let mut conflicts = 0;
+        for h in handles {
+            match h.await.expect("join") {
+                Ok(_) => wins += 1,
+                Err(FloeError::PreconditionFailed { .. }) => conflicts += 1,
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert_eq!(wins, 1);
+        assert_eq!(conflicts, 31);
+
+        // Atomic CAS via put_if_match
+        let cas_key = "namespaces/fsync/manifest.json";
+        let init = store
+            .put_if_not_exists(cas_key, Bytes::from_static(b"0"))
+            .await
+            .expect("init manifest");
+        assert!(matches!(
+            store
+                .put_if_match(cas_key, Bytes::from_static(b"bad"), "stale-etag")
+                .await,
+            Err(FloeError::PreconditionFailed { .. })
+        ));
+        let updated = store
+            .put_if_match(cas_key, Bytes::from_static(b"1"), &init.etag)
+            .await
+            .expect("cas update");
+        assert_ne!(updated.etag, init.etag);
+        let got = store.get(cas_key).await.expect("read after write");
+        assert_eq!(got.bytes, Bytes::from_static(b"1"));
+        assert_eq!(got.etag, updated.etag);
+
+        // Concurrent CAS increments on shared manifest key
+        let mut cas_handles = Vec::new();
+        for _ in 0..16 {
+            let s = Arc::clone(&store);
+            cas_handles.push(tokio::spawn(async move {
+                loop {
+                    let cur = s.get(cas_key).await.expect("get");
+                    let val: u64 = std::str::from_utf8(&cur.bytes)
+                        .expect("utf8")
+                        .parse()
+                        .expect("u64");
+                    let next = Bytes::from((val + 1).to_string());
+                    match s.put_if_match(cas_key, next, &cur.etag).await {
+                        Ok(_) => break,
+                        Err(FloeError::PreconditionFailed { .. }) => continue,
+                        Err(e) => panic!("unexpected cas err: {e:?}"),
+                    }
+                }
+            }));
+        }
+        for h in cas_handles {
+            h.await.expect("join");
+        }
+        let final_val: u64 = std::str::from_utf8(&store.get(cas_key).await.expect("get").bytes)
+            .expect("utf8")
+            .parse()
+            .expect("u64");
+        assert_eq!(final_val, 17);
     }
 }

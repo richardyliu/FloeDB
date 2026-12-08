@@ -81,7 +81,7 @@ impl Default for Step3BenchConfig {
             top_k: 10,
             n_probe: 16,
             synthetic_rtt_ms: 40,
-            chunk_size: 128 * 1024,
+            chunk_size: 256 * 1024,
             singleflight_concurrency: 50,
         }
     }

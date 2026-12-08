@@ -6,10 +6,10 @@ pub mod memory;
 pub mod remote;
 pub mod traits;
 
-pub use instrumented::{InstrumentedObjectStore, LatencyProfile};
+pub use instrumented::{InstrumentedObjectStore, LatencyProfile, StragglerProfile};
 pub use local::LocalFsObjectStore;
 pub use memory::InMemoryObjectStore;
-pub use remote::{RemoteObjectStore, S3Config};
+pub use remote::{HedgeConfig, HedgeStatsSnapshot, HedgedObjectStore, RemoteObjectStore, S3Config};
 pub use traits::{GetResult, ObjectStore, ObjectStoreMetricsSnapshot, PutResult};
 
 #[cfg(test)]
