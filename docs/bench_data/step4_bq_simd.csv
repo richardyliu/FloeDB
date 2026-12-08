@@ -1,0 +1,8 @@
+kind,label,dim_or_oversample,recall_at_10,cold_p50_ms,warm_p50_ms,hot_p50_ms,avg_rtts,avg_get_range_count,postings_pct_read,compression_ratio,global_kmeans_runs,splits_triggered,merges_triggered,immutability_violations
+footprint,dim_128,128,,,,,,,,18.11,,,,0
+footprint,dim_768,768,,,,,,,,21.90,,,,0
+oversample,oversample_2,2,0.7440,158.802,5.736,2.243,3.00,1.56,0.2021,,,,,0
+oversample,oversample_4,4,0.9200,158.914,5.564,2.301,3.00,2.44,0.3276,,,,,0
+oversample,oversample_8,8,0.9960,203.226,6.467,2.641,3.00,8.12,1.0505,,,,,0
+oversample,oversample_16,16,1.0000,240.873,9.920,3.033,3.00,16.52,1.9986,,,,,0
+spfresh,stream_50k_up_10k_del,90000,0.9520,,,,,,,,0,474,207,0

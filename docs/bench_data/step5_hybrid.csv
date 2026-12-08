@@ -1,0 +1,16 @@
+kind,scenario_or_mode,selectivity_pct,tier,queries,recall_at_10,mrr_at_10,max_bm25_score_delta,p50_ms,p95_ms,p99_ms,avg_rtts,postings_bytes_read,postings_pct_read,full_postings_gets,attrs_bytes_read,bm25_postings_bytes_read,bm25_postings_pct_read,blocks_decoded,blocks_pruned,clusters_pruned,clusters_probed,immutability_violations
+filtered_vector,selectivity_50pct_uniform,50.0,Cold,20,0.9800,,,385.663,426.430,450.498,5.00,1287135,1.5469,0,261704,,,,0.0,16.0,0
+filtered_vector,selectivity_50pct_uniform,50.0,Warm_NVMe,20,0.9800,,,13.588,15.638,18.639,0.00,0,0.0000,0,0,,,,0.0,16.0,0
+filtered_vector,selectivity_50pct_uniform,50.0,Hot_RAM,20,0.9800,,,4.702,5.904,6.701,0.00,0,0.0000,0,0,,,,0.0,16.0,0
+filtered_vector,selectivity_10pct_uniform,10.0,Cold,20,1.0000,,,403.972,435.764,469.936,5.00,1538567,1.8491,0,270114,,,,5.0,17.0,0
+filtered_vector,selectivity_10pct_uniform,10.0,Warm_NVMe,20,1.0000,,,11.995,14.733,16.287,0.00,0,0.0000,0,0,,,,5.0,17.0,0
+filtered_vector,selectivity_10pct_uniform,10.0,Hot_RAM,20,1.0000,,,4.429,5.499,5.838,0.00,0,0.0000,0,0,,,,5.0,17.0,0
+filtered_vector,selectivity_1pct_uniform,1.0,Cold,20,1.0000,,,510.773,601.045,624.064,5.35,2391535,2.8742,0,386567,,,,221.0,31.1,0
+filtered_vector,selectivity_1pct_uniform,1.0,Warm_NVMe,20,1.0000,,,14.612,17.513,18.170,0.00,0,0.0000,0,0,,,,221.0,31.1,0
+filtered_vector,selectivity_1pct_uniform,1.0,Hot_RAM,20,1.0000,,,6.076,7.420,7.656,0.00,0,0.0000,0,0,,,,221.0,31.1,0
+hybrid_fts,bm25_only,,Cold,6,1.0000,1.0000,0.00e0,573.918,607.937,607.937,5.00,1230389,1.4787,0,,564885,7.1513,213.50,195.17,,,0
+hybrid_fts,bm25_only,,Warm_NVMe,6,1.0000,1.0000,0.00e0,33.792,39.159,39.159,0.00,0,0.0000,0,,0,0.0000,213.50,195.17,,,0
+hybrid_fts,bm25_only,,Hot_RAM,6,1.0000,1.0000,0.00e0,22.840,26.091,26.091,0.00,0,0.0000,0,,0,0.0000,213.50,195.17,,,0
+hybrid_fts,hybrid_rrf_k60,,Cold,20,1.0000,1.0000,0.00e0,850.996,918.116,929.919,5.00,5082837,6.1087,0,,477952,6.0507,0.00,0.00,,,0
+hybrid_fts,hybrid_rrf_k60,,Warm_NVMe,20,1.0000,1.0000,0.00e0,42.098,44.095,45.072,0.00,0,0.0000,0,,0,0.0000,0.00,0.00,,,0
+hybrid_fts,hybrid_rrf_k60,,Hot_RAM,20,1.0000,1.0000,0.00e0,29.733,31.816,33.222,0.00,0,0.0000,0,,0,0.0000,0.00,0.00,,,0

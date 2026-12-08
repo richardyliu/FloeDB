@@ -1,0 +1,3 @@
+mode,dataset,hedged,queries,recall_at_10,cold_p50_ms,cold_p95_ms,cold_p99_ms,primary_requests,hedges_issued,hedges_won,primaries_cancelled,hedges_cancelled,extra_get_pct,rolling_p50_us,immutability_violations,p99_reduction_pct
+unhedged,sift1m_l2,false,100,0.986000,695.420,947.602,956.085,5207,0,0,0,0,0.0000,42139,0,27.282
+hedged,sift1m_l2,true,100,0.986000,387.632,600.493,695.244,5207,289,267,267,22,5.5502,41976,0,27.282

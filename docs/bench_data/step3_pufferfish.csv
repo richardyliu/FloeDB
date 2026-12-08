@@ -1,0 +1,9 @@
+kind,tier,consistency,queries,n_probe,recall_at_10,p50_ms,p95_ms,p99_ms,avg_rtts,avg_ram_hits,avg_nvme_hits,avg_obj_store_hits,avg_obj_bytes_read,amplification_ratio,errors,immutability_violations
+tier,cold,strong,20,16,1.0000,405.339,470.611,503.708,3.00,0.00,0.00,18.00,5033126,,,0
+tier,cold,eventual,20,16,1.0000,410.829,463.605,466.588,3.00,0.00,0.00,18.00,5033126,,,0
+tier,warm_nvme,eventual,20,16,1.0000,11.600,13.935,14.230,0.00,1.00,17.00,0.00,0,,,0
+tier,warm_nvme,strong,20,16,1.0000,52.770,61.094,63.458,1.00,0.00,17.00,1.00,5400,,,0
+tier,hot_ram,eventual,20,16,1.0000,4.445,7.552,7.723,0.00,18.00,0.00,0.00,0,,,0
+tier,hot_ram,strong,20,16,1.0000,50.220,67.557,76.913,1.00,17.00,0.00,1.00,5400,,,0
+singleflight,burst_50,eventual,50,16,,516.843,,,,,,,5519982,1.0000,0,0
+failover,kill_1_of_3,strong,20,16,,49.114,,450.084,,,,,,,0,0

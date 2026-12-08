@@ -1,0 +1,5 @@
+kind,scenario,backend,seed,writers,engine_nodes,ops_or_docs,wal_segments,synthetic_rtt_ms,ops_per_sec,cas_put_count,cas_conflict_count,group_commit_amp_ratio,recall_at_10,p50_ms,p95_ms,p99_ms,avg_rtts,avg_bytes_read,immutability_violations
+write,write_64_writers_group_commit,LocalFsObjectStore,20261206,64,1,10000,208,0,2177.42,416,0,48.08,,23.245,48.389,54.289,,,0
+write,write_64_writers_8_nodes_cas_contention,LocalFsObjectStore,20261206,64,8,10000,1609,0,73.92,12807,9396,6.22,,444.014,2988.105,5441.979,,,0
+query,query_10k_wal_0ms_rtt,LocalFsObjectStore (0ms RTT),20261206,1,1,10000,10,0,,,,,1.0000,49.623,67.847,72.528,2.00,5521067,0
+query,query_10k_wal_40ms_rtt,LocalFsObjectStore (+40ms synthetic RTT),20261206,1,1,10000,10,40,,,,,1.0000,135.937,144.654,145.574,2.00,5521067,0

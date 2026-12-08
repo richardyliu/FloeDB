@@ -1,0 +1,4 @@
+round,dataset,initial_docs,initial_clusters,upserts,deletes,global_kmeans_runs,prior_pst_bytes_read,total_pst_bytes,prior_pst_read_pct,bytes_written,total_index_bytes,write_amplification_pct,clusters_reused,clusters_rewritten,splits_triggered,merges_triggered,doc_count,cluster_count,post_update_recall_at_10,deleted_locator_map_objects,branch_verified,immutability_violations
+1,sift1m_l2,200000,1024,800,27,0,5139972,109063232,4.7128,7421256,115188592,6.4427,996,23,0,5,200773,1019,0.950000,2,true,0
+2,sift1m_l2,200000,1024,800,27,0,5104386,109493761,4.6618,7388396,115188592,6.4142,1000,18,1,2,201546,1018,0.950000,2,true,0
+3,sift1m_l2,200000,1024,800,27,0,5245111,109924514,4.7716,7541631,115188592,6.5472,1001,17,1,1,202319,1018,0.950000,2,true,0

@@ -1,0 +1,86 @@
+{
+  "config": {
+    "seed": 2026120602,
+    "doc_count": 100000,
+    "vector_dim": 128,
+    "num_modes": 1200,
+    "cluster_count": null,
+    "max_iters": 12,
+    "batch_size": 2500,
+    "queries": 25,
+    "top_k": 10,
+    "synthetic_rtt_ms": 40,
+    "n_probe_values": [
+      4,
+      8,
+      16,
+      32
+    ]
+  },
+  "index_build_ms": 51017.775453,
+  "actual_clusters": 781,
+  "centroids_bytes": 431144,
+  "postings_total_bytes": 55483033,
+  "curve": [
+    {
+      "n_probe": 4,
+      "recall_at_10": 1.0,
+      "cold_p50_ms": 129.33551400000002,
+      "cold_p95_ms": 140.55511900000002,
+      "cold_p99_ms": 222.874663,
+      "avg_rtts": 3.0,
+      "get_count": 2.0,
+      "get_range_count": 4.0,
+      "bytes_read": 733754,
+      "postings_bytes_read": 298495,
+      "postings_total_bytes": 55483033,
+      "postings_pct_read": 0.5379932996813638,
+      "immutability_violations": 0
+    },
+    {
+      "n_probe": 8,
+      "recall_at_10": 1.0,
+      "cold_p50_ms": 131.061176,
+      "cold_p95_ms": 135.249314,
+      "cold_p99_ms": 135.316418,
+      "avg_rtts": 3.0,
+      "get_count": 2.0,
+      "get_range_count": 8.0,
+      "bytes_read": 1023938,
+      "postings_bytes_read": 588679,
+      "postings_total_bytes": 55483033,
+      "postings_pct_read": 1.0610072452239587,
+      "immutability_violations": 0
+    },
+    {
+      "n_probe": 16,
+      "recall_at_10": 1.0,
+      "cold_p50_ms": 132.60123800000002,
+      "cold_p95_ms": 138.667835,
+      "cold_p99_ms": 141.30857,
+      "avg_rtts": 3.0,
+      "get_count": 2.0,
+      "get_range_count": 16.0,
+      "bytes_read": 1606166,
+      "postings_bytes_read": 1170907,
+      "postings_total_bytes": 55483033,
+      "postings_pct_read": 2.11038751252117,
+      "immutability_violations": 0
+    },
+    {
+      "n_probe": 32,
+      "recall_at_10": 1.0,
+      "cold_p50_ms": 135.61539,
+      "cold_p95_ms": 169.57329099999998,
+      "cold_p99_ms": 245.525363,
+      "avg_rtts": 3.0,
+      "get_count": 2.0,
+      "get_range_count": 32.0,
+      "bytes_read": 2742469,
+      "postings_bytes_read": 2307210,
+      "postings_total_bytes": 55483033,
+      "postings_pct_read": 4.158406408676325,
+      "immutability_violations": 0
+    }
+  ]
+}

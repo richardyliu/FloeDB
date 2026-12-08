@@ -1,0 +1,49 @@
+{
+  "config": {
+    "output_dir": ".floe-data/v08_local_bench",
+    "writers": 16,
+    "ops_per_writer": 16,
+    "max_batch_ops": 2,
+    "vector_dim": 128,
+    "synthetic_rtt_ms": 40,
+    "jitter_ms": 0,
+    "seed": 2026120802
+  },
+  "unpipelined": {
+    "mode": "unpipelined_2rtt",
+    "enable_pipelining": false,
+    "writers": 16,
+    "total_ops": 256,
+    "batches_committed": 128,
+    "pipelined_batches": 0,
+    "elapsed_ms": 11381.158375,
+    "ops_per_sec": 22.493316722692562,
+    "batches_per_sec": 11.246658361346281,
+    "p50_ms": 707.438917,
+    "p95_ms": 717.90925,
+    "p99_ms": 722.791458,
+    "cas_conflicts": 0,
+    "cas_retries": 0,
+    "lost_writes": 0,
+    "immutability_violations": 0
+  },
+  "pipelined": {
+    "mode": "pipelined_1rtt",
+    "enable_pipelining": true,
+    "writers": 16,
+    "total_ops": 256,
+    "batches_committed": 128,
+    "pipelined_batches": 127,
+    "elapsed_ms": 5830.044583,
+    "ops_per_sec": 43.910470384133596,
+    "batches_per_sec": 21.955235192066798,
+    "p50_ms": 358.581042,
+    "p95_ms": 366.987,
+    "p99_ms": 401.628959,
+    "cas_conflicts": 0,
+    "cas_retries": 0,
+    "lost_writes": 0,
+    "immutability_violations": 0
+  },
+  "throughput_speedup": 1.952156319385045
+}

@@ -1,0 +1,16 @@
+kind,label,tier_or_scale,docs_or_ops,recall_at_10,p50_ms,p95_ms,p99_ms,ops_per_sec,avg_rtts,avg_get_range_count,postings_pct_read,bytes_copied_or_gb,monthly_usd_or_reclaimed,immutability_violations
+cow_branch,branch_1m,1M_docs,1000000,,10.934,14.197,14.197,,,,,0,10,0
+gc_stress,safe_gc,ttl_sweep,8,,,,,,,,,19,12,0
+write_throughput,group_commit_64w,localfs,10000,,40.241,49.883,144.655,1570.63,,,,,,0
+e2e_500k,pure_vector_bq8x,Cold,500000,0.9533,453.943,598.514,781.289,,3.00,16.00,0.3912,,,0
+e2e_500k,pure_vector_bq8x,Warm_NVMe,500000,0.9533,36.193,42.865,43.958,,0.00,0.00,0.0000,,,0
+e2e_500k,pure_vector_bq8x,Hot_RAM,500000,0.9533,10.943,11.622,11.840,,0.00,0.00,0.0000,,,0
+e2e_500k,filtered_vector_1pct,Cold,500000,1.0000,789.616,1042.353,1109.914,,5.00,90.93,1.7459,,,0
+e2e_500k,filtered_vector_1pct,Warm_NVMe,500000,1.0000,52.859,61.037,64.118,,0.00,0.00,0.0000,,,0
+e2e_500k,filtered_vector_1pct,Hot_RAM,500000,1.0000,19.964,22.325,22.729,,0.00,0.00,0.0000,,,0
+e2e_500k,hybrid_rrf_k60,Cold,500000,1.0000,2430.706,2508.185,2559.282,,5.00,295.93,5.1848,,,0
+e2e_500k,hybrid_rrf_k60,Warm_NVMe,500000,1.0000,218.731,229.270,232.878,,0.00,0.00,0.0000,,,0
+e2e_500k,hybrid_rrf_k60,Hot_RAM,500000,1.0000,151.055,158.104,167.015,,0.00,0.00,0.0000,,,0
+cost_model,floe_vs_hnsw_10M,10M,10000000,,,,,,,,,37.19,12.96,0
+cost_model,floe_vs_hnsw_100M,100M,100000000,,,,,,,,,371.93,129.59,0
+cost_model,floe_vs_hnsw_1B,1B,1000000000,,,,,,,,,3719.33,1295.95,0

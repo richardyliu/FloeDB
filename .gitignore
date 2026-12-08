@@ -1,6 +1,13 @@
-# Internal design docs, arXiv paper drafts, agent guidelines, frozen specs & bench outputs
-/docs/
-/paper/
+# Internal design docs, arXiv paper drafts, agent guidelines & private working files
+# Public allowlist inside /docs/ and /paper/: frozen specs, archived benchmark data, and baseline harness
+/docs/*
+!/docs/bench_data/
+!/docs/spec_invariants.md
+!/docs/spec_storage_format.md
+!/docs/spec_traits.md
+/paper/*
+!/paper/data/
+!/paper/baselines/
 AGENTS.md
 GEMINI.md
 CLAUDE.md
@@ -8,7 +15,7 @@ DESIGN.md
 WRITEUP_LOG.md
 TEAMWORK_PROMPT.md
 BLOG_WRITEUP_DRAFT.md
-spec_*.md
+/spec_*.md
 .env.bench
 .env.bench.*
 

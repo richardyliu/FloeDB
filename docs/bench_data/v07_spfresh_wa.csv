@@ -1,0 +1,3 @@
+storage_layout,initial_docs,vector_dim,initial_clusters,rounds,incremental_upserts,incremental_deletes,incremental_pct,global_kmeans_runs,total_index_bytes,bytes_written_during_incremental_index,avg_bytes_written_per_round,write_amplification_pct,write_amplification_cumulative_pct,clusters_reused,clusters_rewritten,splits_triggered,merges_triggered,final_doc_count,final_clusters,post_update_recall_at_10,immutability_violations
+monolithic,200000,128,1024,3,2400,157,1.278,0,115285758,348565029,116188343,100.7829,302.3487,0,3068,6,5,202243,1025,0.9440,0
+cluster_sharded,200000,128,1024,3,2400,157,1.278,0,115483824,19050679,6350226,5.4988,16.4964,2992,76,6,5,202243,1025,0.9440,0
